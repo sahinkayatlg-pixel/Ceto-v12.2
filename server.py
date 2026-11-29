@@ -1,0 +1,98 @@
+import os, json, time, threading, urllib.request, urllib.parse, urllib.error, webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+from engine import bars, indicators, market, scan
+ROOT=Path(__file__).resolve().parent
+LOCK=threading.Lock(); RATE=threading.Lock(); LAST=0; STATE={'running':False,'done':0,'total':0,'rows':[],'errors':[],'market':None,'message':'Tarama başlatılmadı.','cutoff':None}; CACHE={}
+
+def get(base,path,**params):
+    global LAST
+    url=base+path+('?' + urllib.parse.urlencode(params) if params else '')
+    for attempt in range(3):
+        with RATE:
+            wait=max(0,LAST+.13-time.monotonic()); time.sleep(wait); LAST=time.monotonic()
+        try:
+            req=urllib.request.Request(url,headers={'User-Agent':'Ceto-V12.2/1.0','Accept':'application/json'})
+            with urllib.request.urlopen(req,timeout=12) as f: return json.load(f)
+        except urllib.error.HTTPError as e:
+            if e.code in (418,429):
+                with RATE: LAST=max(LAST,time.monotonic()+min(120,int(e.headers.get('Retry-After','10') or 10)))
+            elif e.code<500: raise RuntimeError(f'Binance HTTP {e.code}: bölgesel erişim / API hatası') from e
+        except (TimeoutError,urllib.error.URLError): pass
+        time.sleep(1+attempt)
+    raise RuntimeError('Binance bağlantısı başarısız veya hız sınırı aşıldı')
+F='https://fapi.binance.com'; S='https://api.binance.com'
+def candles(symbol,interval,cutoff,spot=False):
+    span=3600000 if interval=='1h' else 14400000
+    bucket=cutoff//span*span
+    key=(symbol,interval,bucket,spot)
+    if key not in CACHE:
+        raw=get(S if spot else F,'/api/v3/klines' if spot else '/fapi/v1/klines',symbol=symbol,interval=interval,endTime=bucket-1,limit=499)
+        a=indicators(bars(raw,cutoff))
+        if not a or a[-1]['end']!=bucket-1: raise ValueError('Son kapanmış mum eksik')
+        if spot: CACHE[key]=a
+        else: return a
+    return CACHE[key]
+def run(limit):
+    try:
+        cutoff=int(get(F,'/fapi/v1/time')['serverTime']); cutoff=cutoff//3600000*3600000
+        # A single snapshot: all pairs evaluated for the same hour, even across a new close.
+        for key in list(CACHE):
+            span=3600000 if key[1]=='1h' else 14400000
+            if key[2]!=cutoff//span*span: CACHE.pop(key,None)
+        btc1=candles('BTCUSDT','1h',cutoff,True); btc4=candles('BTCUSDT','4h',cutoff,True)
+        m=market(btc1,btc4)
+        info=get(F,'/fapi/v1/exchangeInfo'); syms=[]
+        for s in info['symbols']:
+            if s.get('status')!='TRADING' or s.get('contractType')!='PERPETUAL' or s.get('quoteAsset')!='USDT': continue
+            filters={x['filterType']:x for x in s['filters']}; syms.append((s['symbol'],float(filters['PRICE_FILTER']['tickSize']),float(filters['LOT_SIZE']['minQty'])))
+        # Sort by turnover for optional short scans; full scan includes all eligible contracts.
+        if limit:
+            tickers=get(F,'/fapi/v1/ticker/24hr'); vols={x['symbol']:float(x['quoteVolume']) for x in tickers}; syms.sort(key=lambda x:vols.get(x[0],0),reverse=True); syms=syms[:limit]
+        else: syms.sort()
+        with LOCK: STATE.update(total=len(syms),market=m,cutoff=cutoff,message='Tarama sürüyor')
+        def work(item):
+            s,tick,minqty=item
+            return scan(s,candles(s,'1h',cutoff),candles(s,'4h',cutoff),btc4,tick,minqty)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            jobs={pool.submit(work,s):s[0] for s in syms}
+            for fut in as_completed(jobs):
+                try:
+                    row=fut.result()
+                    with LOCK: STATE['rows'].append(row)
+                except Exception as e:
+                    with LOCK: STATE['errors'].append({'symbol':jobs[fut],'error':str(e)})
+                finally:
+                    with LOCK: STATE['done']+=1
+        with LOCK: STATE['message']='Tarama tamamlandı' if not STATE['errors'] else 'Tarama tamamlandı; bazı pariteler değerlendirilemedi.'
+    except Exception as e:
+        with LOCK: STATE['message']='Tarama başarısız: '+str(e)
+    finally:
+        with LOCK: STATE['running']=False
+class Handler(BaseHTTPRequestHandler):
+    def reply(self,data,code=200,mime='application/json; charset=utf-8'):
+        payload=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if mime.startswith('application/json') else data
+        self.send_response(code); self.send_header('Content-Type',mime); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(payload))); self.end_headers(); self.wfile.write(payload)
+    def do_GET(self):
+        if self.path=='/': return self.reply((ROOT/'index.html').read_bytes(),mime='text/html; charset=utf-8')
+        if self.path=='/api/status':
+            with LOCK: data=json.loads(json.dumps(STATE))
+            return self.reply(data)
+        self.reply({'error':'Bulunamadı'},404)
+    def do_POST(self):
+        if self.path!='/api/scan': return self.reply({'error':'Bulunamadı'},404)
+        try:
+            data=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length',0)),4096)) or b'{}'); limit=int(data.get('limit',0)); assert limit in (0,25,100)
+        except Exception: return self.reply({'error':'Geçersiz tarama kapsamı'},400)
+        with LOCK:
+            if STATE['running']: return self.reply({'error':'Zaten tarama yapılıyor'},409)
+            STATE.update(running=True,done=0,total=0,rows=[],errors=[],market=None,message='Binance verileri alınıyor…',cutoff=None)
+        threading.Thread(target=run,args=(limit,),daemon=True).start(); self.reply({'ok':True})
+    def log_message(self,*args): pass
+if __name__=='__main__':
+    server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler)
+    print('ÇETO V12.2 server ready',flush=True)
+    # Hosted service: do not open a local browser.
+    try: server.serve_forever()
+    except KeyboardInterrupt: server.server_close()
