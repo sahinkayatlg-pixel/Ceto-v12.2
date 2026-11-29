@@ -75,13 +75,15 @@ class Handler(BaseHTTPRequestHandler):
         payload=json.dumps(data,ensure_ascii=False,allow_nan=False).encode() if mime.startswith('application/json') else data
         self.send_response(code); self.send_header('Content-Type',mime); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(payload))); self.end_headers(); self.wfile.write(payload)
     def do_GET(self):
-        if self.path=='/': return self.reply((ROOT/'index.html').read_bytes(),mime='text/html; charset=utf-8')
-        if self.path=='/api/status':
+        path=urllib.parse.urlsplit(self.path).path.rstrip('/') or '/'
+        if path in ('/','/index.html'): return self.reply((ROOT/'index.html').read_bytes(),mime='text/html; charset=utf-8')
+        if path=='/favicon.ico': return self.reply(b'',204,'image/x-icon')
+        if path=='/api/status':
             with LOCK: data=json.loads(json.dumps(STATE))
             return self.reply(data)
         self.reply({'error':'Bulunamadı'},404)
     def do_POST(self):
-        if self.path!='/api/scan': return self.reply({'error':'Bulunamadı'},404)
+        if urllib.parse.urlsplit(self.path).path.rstrip('/')!='/api/scan': return self.reply({'error':'Bulunamadı'},404)
         try:
             data=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length',0)),4096)) or b'{}'); limit=int(data.get('limit',0)); assert limit in (0,25,100)
         except Exception: return self.reply({'error':'Geçersiz tarama kapsamı'},400)
@@ -89,7 +91,8 @@ class Handler(BaseHTTPRequestHandler):
             if STATE['running']: return self.reply({'error':'Zaten tarama yapılıyor'},409)
             STATE.update(running=True,done=0,total=0,rows=[],errors=[],market=None,message='Binance verileri alınıyor…',cutoff=None)
         threading.Thread(target=run,args=(limit,),daemon=True).start(); self.reply({'ok':True})
-    def log_message(self,*args): pass
+    def log_message(self,fmt,*args):
+        print('%s %s' % (self.command, self.path.split('?')[0]),flush=True)
 if __name__=='__main__':
     server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler)
     print('ÇETO V12.2 server ready',flush=True)
