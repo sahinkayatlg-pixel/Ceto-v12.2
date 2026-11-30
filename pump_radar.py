@@ -32,6 +32,29 @@ def features(rows):
             'breakout':price>max(float(x[2]) for x in prev),
             'end':int(last[6])+1}
 
+def radar_features(rows, btc_change60):
+    x=features(rows)
+    if len(rows)<27: raise ValueError('Hacim devamlılığı için veri eksik')
+    previous=max(features(rows[:-1])['rvol'],features(rows[:-2])['rvol'])
+    return dict(x,prev_rvol=previous,btc_change60=btc_change60)
+
+def detector(x, oi):
+    # Experimental filters tested on the same historical sample, not validated out of sample.
+    prev=x.get('prev_rvol'); btc=x.get('btc_change60')
+    if x['change60']>=25 or x['change5']>=12: return 'GEÇ HAREKET / RİSK'
+    if prev is None or btc is None or oi is None: return 'EKSİK VERİ'
+    c=x['change60']; r=x['rvol']
+    if not (0<x['change5']<12 and 0<=c<15): return '—'
+    confirm=oi>=5 or x['buy']>=.55
+    if r>=10 and prev>=2 and c>btc:
+        return 'PATLAMA DEDEKTÖRÜ' if confirm else 'HACİM ANOMALİSİ'
+    if r>=3 and prev>=1.5 and c>=1 and c-btc>=2 and confirm:
+        return 'ERKEN KEŞİF'
+    return '—'
+
+def potential(x):
+    return detector(x,5) in ('PATLAMA DEDEKTÖRÜ','ERKEN KEŞİF')
+
 def base_score(x):
     v=x['rvol']; b=x['buy']; c=x['change5']
     return ((25 if v>=3 else 15 if v>=2 else 8 if v>=1.5 else 0)
@@ -74,7 +97,7 @@ def enrich(get, symbol, x, cutoff):
     elif score>=50: label='İZLE'
     else: label='ZAYIF'
     return dict(x,symbol=symbol,score=score,oi=oi,funding=funding,m1=m1,m15=m15,
-                label=label,errors=errors,extended=extended)
+                label=label,errors=errors,extended=extended,detector=detector(x,oi))
 
 def run_radar(get, limit, state, lock):
     try:
@@ -88,9 +111,15 @@ def run_radar(get, limit, state, lock):
             syms=sorted(syms,key=lambda s:vols.get(s,0),reverse=True)[:limit]
         else: syms.sort()
         with lock: state.update(total=len(syms),cutoff=cutoff,message='5 dk ön tarama')
+        try:
+            btc=candles(get,'BTCUSDT','5m',cutoff,27)
+            btc_change60=100*(float(btc[-1][4])/float(btc[-13][4])-1)
+        except Exception as e:
+            btc_change60=None
+            with lock: state['errors'].append({'symbol':'BTCUSDT','error':str(e)})
         candidates=[]
         with ThreadPoolExecutor(max_workers=6) as pool:
-            jobs={pool.submit(lambda s:features(candles(get,s,'5m',cutoff,25)),s):s for s in syms}
+            jobs={pool.submit(lambda s:radar_features(candles(get,s,'5m',cutoff,27),btc_change60),s):s for s in syms}
             for f in as_completed(jobs):
                 s=jobs[f]
                 try:
@@ -101,7 +130,7 @@ def run_radar(get, limit, state, lock):
                     with lock: state['errors'].append({'symbol':s,'error':str(e)})
                 finally:
                     with lock: state['done']+=1
-        candidates.sort(key=lambda t:(base_score(t[1]),t[1]['rvol']),reverse=True)
+        candidates.sort(key=lambda t:(potential(t[1]),base_score(t[1]),t[1]['rvol']),reverse=True)
         selected=candidates[:25]
         with lock: state.update(candidates=len(candidates),enrich_total=len(selected),message='Adaylar detaylı inceleniyor')
         with ThreadPoolExecutor(max_workers=5) as pool:
