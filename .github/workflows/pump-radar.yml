@@ -1,0 +1,18 @@
+name: Pump radar checks
+on:
+  push:
+    branches: [feature/pump-radar, main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile server.py pump_radar.py engine.py
+      - run: python -m unittest test_pump_radar -v

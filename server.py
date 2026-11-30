@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from engine import bars, indicators, market, scan
+from pump_radar import run_radar, initial_state
+RADAR=initial_state()
 ROOT=Path(__file__).resolve().parent
 LOCK=threading.Lock(); RATE=threading.Lock(); LAST=0; STATE={'running':False,'done':0,'total':0,'rows':[],'errors':[],'market':None,'message':'Tarama başlatılmadı.','cutoff':None}; CACHE={}
 
@@ -77,18 +79,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=urllib.parse.urlsplit(self.path).path.rstrip('/') or '/'
         if path in ('/','/index.html'): return self.reply((ROOT/'index.html').read_bytes(),mime='text/html; charset=utf-8')
+        if path=='/radar': return self.reply((ROOT/'radar.html').read_bytes(),mime='text/html; charset=utf-8')
+        if path=='/api/radar/status':
+            with LOCK: data=json.loads(json.dumps(RADAR))
+            return self.reply(data)
         if path=='/favicon.ico': return self.reply(b'',204,'image/x-icon')
         if path=='/api/status':
             with LOCK: data=json.loads(json.dumps(STATE))
             return self.reply(data)
         self.reply({'error':'Bulunamadı'},404)
     def do_POST(self):
-        if urllib.parse.urlsplit(self.path).path.rstrip('/')!='/api/scan': return self.reply({'error':'Bulunamadı'},404)
+        path=urllib.parse.urlsplit(self.path).path.rstrip('/')
+        if path not in ('/api/scan','/api/radar/scan'): return self.reply({'error':'Bulunamadı'},404)
         try:
             data=json.loads(self.rfile.read(min(int(self.headers.get('Content-Length',0)),4096)) or b'{}'); limit=int(data.get('limit',0)); assert limit in (0,25,100)
         except Exception: return self.reply({'error':'Geçersiz tarama kapsamı'},400)
+        if path=='/api/radar/scan':
+            with LOCK:
+                if STATE['running'] or RADAR['running']: return self.reply({'error':'Başka bir tarama sürüyor'},409)
+                RADAR.clear(); RADAR.update(initial_state()); RADAR.update(running=True,message='Binance verileri alınıyor…')
+            threading.Thread(target=run_radar,args=(get,limit,RADAR,LOCK),daemon=True).start()
+            return self.reply({'ok':True})
         with LOCK:
-            if STATE['running']: return self.reply({'error':'Zaten tarama yapılıyor'},409)
+            if STATE['running'] or RADAR['running']: return self.reply({'error':'Başka bir tarama sürüyor'},409)
             STATE.update(running=True,done=0,total=0,rows=[],errors=[],market=None,message='Binance verileri alınıyor…',cutoff=None)
         threading.Thread(target=run,args=(limit,),daemon=True).start(); self.reply({'ok':True})
     def log_message(self,fmt,*args):
