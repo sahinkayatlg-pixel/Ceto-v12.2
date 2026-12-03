@@ -1,0 +1,182 @@
+{
+  "early": {
+    "base": {
+      "n": 166,
+      "net": -48.05,
+      "wr": 39.2,
+      "dd": 99.5,
+      "pf": 0.83,
+      "eq": 151.95,
+      "blocked": 0,
+      "motors": {
+        "PULLBACK": 113,
+        "SWEEP": 27,
+        "RETEST": 11,
+        "MOMENTUM": 3,
+        "RANGE": 12
+      }
+    },
+    "guard": {
+      "n": 29,
+      "net": -21.25,
+      "wr": 34.5,
+      "dd": 33.02,
+      "pf": 0.65,
+      "eq": 178.75,
+      "blocked": 340,
+      "motors": {
+        "PULLBACK": 9,
+        "SWEEP": 14,
+        "RETEST": 2,
+        "MOMENTUM": 4,
+        "RANGE": 0
+      }
+    }
+  },
+  "late": {
+    "base": {
+      "n": 75,
+      "net": 71.35,
+      "wr": 56,
+      "dd": 17.92,
+      "pf": 1.9,
+      "eq": 271.35,
+      "blocked": 0,
+      "motors": {
+        "PULLBACK": 54,
+        "SWEEP": 11,
+        "RETEST": 1,
+        "MOMENTUM": 3,
+        "RANGE": 6
+      }
+    },
+    "guard": {
+      "n": 35,
+      "net": 46.81,
+      "wr": 62.9,
+      "dd": 14.97,
+      "pf": 2.12,
+      "eq": 246.81,
+      "blocked": 92,
+      "motors": {
+        "PULLBACK": 28,
+        "SWEEP": 7,
+        "RETEST": 0,
+        "MOMENTUM": 0,
+        "RANGE": 0
+      }
+    }
+  },
+  "now": [
+    {
+      "m": "PULLBACK",
+      "d": 1,
+      "n": 25,
+      "net": -41.87,
+      "er": -0.4802,
+      "n30": 3,
+      "net30": -3.93,
+      "reason": "NEGATİF GETİRİ",
+      "ok": false
+    },
+    {
+      "m": "PULLBACK",
+      "d": -1,
+      "n": 182,
+      "net": 82.71,
+      "er": 0.1319,
+      "n30": 104,
+      "net30": 74.14,
+      "reason": "UYGUN",
+      "ok": true
+    },
+    {
+      "m": "SWEEP",
+      "d": 1,
+      "n": 11,
+      "net": -17.63,
+      "er": -0.284,
+      "n30": 3,
+      "net30": 3.84,
+      "reason": "AZ VERİ",
+      "ok": false
+    },
+    {
+      "m": "SWEEP",
+      "d": -1,
+      "n": 36,
+      "net": 36.93,
+      "er": 0.3083,
+      "n30": 15,
+      "net30": -5.24,
+      "reason": "SON 30 GÜN NEGATİF",
+      "ok": false
+    },
+    {
+      "m": "RETEST",
+      "d": 1,
+      "n": 1,
+      "net": 1.46,
+      "er": 0.0068,
+      "n30": 0,
+      "net30": 0,
+      "reason": "AZ VERİ",
+      "ok": false
+    },
+    {
+      "m": "RETEST",
+      "d": -1,
+      "n": 11,
+      "net": 13.8,
+      "er": 0.0721,
+      "n30": 5,
+      "net30": 15.54,
+      "reason": "AZ VERİ",
+      "ok": false
+    },
+    {
+      "m": "MOMENTUM",
+      "d": 1,
+      "n": 0,
+      "net": 0,
+      "er": -0.05,
+      "n30": 0,
+      "net30": 0,
+      "reason": "AZ VERİ",
+      "ok": false
+    },
+    {
+      "m": "MOMENTUM",
+      "d": -1,
+      "n": 8,
+      "net": 6.64,
+      "er": 0.0276,
+      "n30": 4,
+      "net30": 11.64,
+      "reason": "AZ VERİ",
+      "ok": false
+    },
+    {
+      "m": "RANGE",
+      "d": 1,
+      "n": 3,
+      "net": -4.86,
+      "er": -0.2163,
+      "n30": 0,
+      "net30": 0,
+      "reason": "AZ VERİ",
+      "ok": false
+    },
+    {
+      "m": "RANGE",
+      "d": -1,
+      "n": 16,
+      "net": -1.23,
+      "er": 0.0298,
+      "n30": 9,
+      "net30": 5,
+      "reason": "NEGATİF GETİRİ",
+      "ok": false
+    }
+  ]
+}
