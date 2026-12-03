@@ -137,7 +137,9 @@ def run(limit):
         ticks=get(F,'/fapi/v1/ticker/24hr')
         vols={x['symbol']:float(x['quoteVolume']) for x in ticks}
         prices={x['symbol']:float(x['lastPrice']) for x in ticks if x.get('lastPrice')}
-        if limit:
+        if limit==20:
+            symbols=sorted((x for x in symbols if x[0] in guardian.SYMBOLS))
+        elif limit:
             symbols.sort(key=lambda x:(-vols.get(x[0],0),x[0]))
             symbols=symbols[:limit]
         else: symbols.sort()
@@ -238,7 +240,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<=n<=4096: raise ValueError()
             data=json.loads(self.rfile.read(n) or b'{}')
             limit=int(data.get('limit',25))
-            if limit not in (0,25,100): raise ValueError()
+            if limit not in (0,20,25,100): raise ValueError()
         except Exception: return self.reply({'error':'Geçersiz tarama kapsamı'},400)
         if path=='/api/scan':
             return self.reply({'ok':True}) if start(limit) else self.reply({'error':'Başka bir tarama sürüyor'},409)
