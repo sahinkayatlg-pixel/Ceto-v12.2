@@ -33,8 +33,7 @@ def candles(symbol,interval,cutoff,spot=False):
         raw=get(S if spot else F,'/api/v3/klines' if spot else '/fapi/v1/klines',symbol=symbol,interval=interval,endTime=bucket-1,limit=499)
         a=indicators(bars(raw,cutoff))
         if not a or a[-1]['end']!=bucket-1: raise ValueError('Son kapanmış mum eksik')
-        if spot: CACHE[key]=a
-        else: return a
+        CACHE[key]=a
     return CACHE[key]
 def run(limit):
     try:
@@ -67,6 +66,7 @@ def run(limit):
                     with LOCK: STATE['errors'].append({'symbol':jobs[fut],'error':str(e)})
                 finally:
                     with LOCK: STATE['done']+=1
+        print(f"Scan complete: {STATE['done']}/{STATE['total']}, errors={len(STATE['errors'])}",flush=True)
         with LOCK: STATE['message']='Tarama tamamlandı' if not STATE['errors'] else 'Tarama tamamlandı; bazı pariteler değerlendirilemedi.'
     except Exception as e:
         with LOCK: STATE['message']='Tarama başarısız: '+str(e)
