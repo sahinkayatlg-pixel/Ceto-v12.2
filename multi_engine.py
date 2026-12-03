@@ -70,8 +70,8 @@ def evaluate(symbol,h,f,btc1,btc4,tick,minqty,live=None):
             else:
                 qty=min(165/c,4/dist); risk=qty*dist
                 if qty<minqty or risk*2.125-.165<2: reason='Minimum miktar/getiri'
-                if live is None or not isfinite(live) or live<=0: reason='Güncel fiyat yok'
-                elif d*(live-c)>.35*dist or d*(live-c)<-.5*dist: reason='Fiyat girişten uzak'
+                if reason is None and (live is None or not isfinite(live) or live<=0): reason='Güncel fiyat yok'
+                elif reason is None and (d*(live-c)>.35*dist or d*(live-c)<-.5*dist): reason='Fiyat girişten uzak'
             if score<65 and reason is None: reason='Skor <65'
             cand=dict(motor=m,side=side,score=int(score),reason=reason,stop=stop,tp1=c+d*dist*1.25,tp2=c+d*dist*3,risk=risk)
             motors[m].append(cand)
