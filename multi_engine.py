@@ -12,9 +12,9 @@ def evaluate(symbol,h,f,btc1,btc4,tick,minqty,live=None):
     if a<=0 or c<=0: raise ValueError('Geçersiz ATR/fiyat')
     def hi(i,n): return max(x['h'] for x in h[i-n+1:i+1])
     def lo(i,n): return min(x['l'] for x in h[i-n+1:i+1])
-    ft=[x['end'] for x in f]; bt=[x['end'] for x in btc4]; ht=[x['end'] for x in btc1]
+    ft=[x['end'] for x in f]; btc_times=[x['end'] for x in btc4]; ht=[x['end'] for x in btc1]
     def context(k):
-        x=h[k]; j=bisect_right(ft,x['t']-1)-1; t=bisect_right(bt,x['t']-1)-1; u=bisect_right(ht,x['end'])-1
+        x=h[k]; j=bisect_right(ft,x['t']-1)-1; t=bisect_right(btc_times,x['t']-1)-1; u=bisect_right(ht,x['end'])-1
         if j<3 or t<0 or u<0: raise ValueError('4S eşleşmesi yok')
         return f[j],f[j-3],btc4[t],btc1[u]
     q,qo,bt,bc=context(i)
@@ -52,7 +52,7 @@ def evaluate(symbol,h,f,btc1,btc4,tick,minqty,live=None):
             armed=tight and d*(kq['c']-kq['e50'])>0 and d*(kq['e50']-kqo['e50'])>0 and d*(kbt['c']-kbt['e50'])>0 and d*(x['c']-x['o'])>0 and strong>=.7 and x['v']>=x['vol']*1.3 and kr<=2.5*ka and d*(x['c']-level)>0
             if not armed: continue
             invalid=any(d*(y['c']-level)<-.5*y['atr'] for y in h[k+1:i])
-            touched=(b['l']<=level+.25*a<c+.25*a and c>level) if L else (b['h']>=level-.25*a and c<level)
+            touched=(b['l']<=level+.25*a and c>level) if L else (b['h']>=level-.25*a and c<level)
             if not invalid and touched and quality and near and trend4 and market:
                 retest=True; break
         momentum=trend4 and market and body and loc>=.75 and rng<=2*a and 1.2<=vr and .15<=ext<=1.2 and (50<=r<=68 if L else 32<=r<=50) and b['adx']>=23 and safe and (c>hi(i-1,8) if L else c<lo(i-1,8))
