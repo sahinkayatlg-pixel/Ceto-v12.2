@@ -8,39 +8,36 @@ RADAR=initial_state()
 ROOT=Path(__file__).resolve().parent
 LOCK=threading.Lock(); RATE=threading.Lock(); LAST=0; STATE={'running':False,'done':0,'total':0,'rows':[],'errors':[],'market':None,'message':'Tarama başlatılmadı.','cutoff':None}; CACHE={}
 
+BLOCKED_UNTIL=0
 def get(base,path,**params):
-    global LAST
+    global LAST,BLOCKED_UNTIL
     url=base+path+('?' + urllib.parse.urlencode(params) if params else '')
     for attempt in range(2):
         while True:
             with RATE:
                 now=time.monotonic()
-                wait=max(0,LAST+.13-now)
+                if now<BLOCKED_UNTIL:
+                    raise RuntimeError('Binance hız sınırı; tarama geçici olarak durduruldu')
+                wait=max(0,LAST+.18-now)
                 if not wait:
                     LAST=now
                     break
             time.sleep(wait)
-        started=time.monotonic()
         try:
-            req=urllib.request.Request(url,headers={'User-Agent':'Ceto-V12.2/1.0','Accept':'application/json'})
-            with urllib.request.urlopen(req,timeout=6) as f:
-                result=json.load(f)
-            elapsed=time.monotonic()-started
-            if elapsed>2: print(f"Slow Binance request: {path} {params.get('symbol','')} {elapsed:.2f}s",flush=True)
-            return result
+            req=urllib.request.Request(url,headers={'User-Agent':'Ceto-V12.2/2.0','Accept':'application/json'})
+            with urllib.request.urlopen(req,timeout=6) as f: return json.load(f)
         except urllib.error.HTTPError as e:
-            print(f"Binance HTTP {e.code}: {path} {params.get('symbol','')}",flush=True)
+            print(f'Binance HTTP {e.code}: {path} {params.get("symbol","")}',flush=True)
             if e.code in (418,429):
-                try: delay=max(10,float(e.headers.get('Retry-After','60')))
-                except (ValueError,TypeError): delay=60
-                with RATE: LAST=max(LAST,time.monotonic()+delay)
-                if e.code==418 or delay>60:
-                    raise RuntimeError(f'Binance hız sınırı: {e.code}; bekleme {delay:.0f}s') from e
-            elif e.code<500: raise RuntimeError(f'Binance HTTP {e.code}: bölgesel erişim / API hatası') from e
+                try: delay=max(60,float(e.headers.get('Retry-After','60')))
+                except (ValueError,TypeError): delay=120
+                with RATE: BLOCKED_UNTIL=max(BLOCKED_UNTIL,time.monotonic()+delay)
+                raise RuntimeError(f'Binance hız sınırı: {e.code}') from e
+            if e.code<500: raise RuntimeError(f'Binance HTTP {e.code}') from e
         except (TimeoutError,urllib.error.URLError) as e:
-            print(f"Binance connection failure: {path} {params.get('symbol','')} {type(e).__name__}",flush=True)
-        if attempt==0: time.sleep(1)
-    raise RuntimeError('Binance bağlantısı başarısız veya hız sınırı aşıldı')
+            print(f'Binance bağlantı hatası: {path} {params.get("symbol","")} {e}',flush=True)
+        if attempt==0: time.sleep(.5)
+    raise RuntimeError('Binance bağlantısı başarısız')
 
 F='https://fapi.binance.com'; S='https://api.binance.com'
 def candles(symbol,interval,cutoff,spot=False):
@@ -54,6 +51,7 @@ def candles(symbol,interval,cutoff,spot=False):
         CACHE[key]=a
     return CACHE[key]
 def run(limit):
+    started_scan=time.monotonic()
     try:
         cutoff=int(get(F,'/fapi/v1/time')['serverTime']); cutoff=cutoff//3600000*3600000
         # A single snapshot: all pairs evaluated for the same hour, even across a new close.
@@ -79,7 +77,7 @@ def run(limit):
             finally:
                 elapsed=time.monotonic()-started
                 if elapsed>3: print(f'Slow scan symbol: {s} {elapsed:.2f}s',flush=True)
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             jobs={pool.submit(work,s):s[0] for s in syms}
             for fut in as_completed(jobs):
                 try:
@@ -88,7 +86,9 @@ def run(limit):
                 except Exception as e:
                     with LOCK: STATE['errors'].append({'symbol':jobs[fut],'error':str(e)})
                 finally:
-                    with LOCK: STATE['done']+=1
+                    with LOCK:
+                        STATE['done']+=1
+                        STATE['elapsed_seconds']=round(time.monotonic()-started_scan,1)
         print(f"Scan complete: {STATE['done']}/{STATE['total']}, errors={len(STATE['errors'])}",flush=True)
         with LOCK: STATE['message']='Tarama tamamlandı' if not STATE['errors'] else 'Tarama tamamlandı; bazı pariteler değerlendirilemedi.'
     except Exception as e:
@@ -125,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({'ok':True})
         with LOCK:
             if STATE['running'] or RADAR['running']: return self.reply({'error':'Başka bir tarama sürüyor'},409)
-            STATE.update(running=True,done=0,total=0,rows=[],errors=[],market=None,message='Binance verileri alınıyor…',cutoff=None)
+            STATE.update(running=True,done=0,total=0,rows=[],errors=[],market=None,message='Binance verileri alınıyor…',cutoff=None,elapsed_seconds=0)
         threading.Thread(target=run,args=(limit,),daemon=True).start(); self.reply({'ok':True})
     def log_message(self,fmt,*args):
         print('%s %s' % (self.command, self.path.split('?')[0]),flush=True)
