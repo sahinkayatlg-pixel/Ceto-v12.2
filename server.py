@@ -269,7 +269,7 @@ def self_test():
         get=fake; CANCEL.clear(); STARTED=time.monotonic()
         STATE.clear(); STATE.update(fresh(),running=True)
         run(25)
-        assert STATE['done']==25 and len(STATE['rows'])==25 and not STATE['errors'],STATE['message']
+        assert STATE['done']==25 and len(STATE['rows'])==25 and not STATE['errors'],(STATE['message'],STATE['errors'][:3])
         assert all(len(r['motors'])==5 for r in STATE['rows'])
         first_rows={r['symbol']:r for r in STATE['rows']}
         first_calls=len([c for c in calls if c[0].endswith('/klines')])
