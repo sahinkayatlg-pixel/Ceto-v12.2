@@ -6,6 +6,7 @@ from pathlib import Path
 from engine import bars, indicators, market, scan
 from pump_radar import run_radar, initial_state
 from multi_engine import evaluate
+import guardian
 
 ROOT=Path(__file__).resolve().parent
 F='https://fapi.binance.com'; S='https://api.binance.com'
@@ -23,7 +24,7 @@ RADAR=initial_state()
 def fresh():
     return dict(running=False,done=0,total=0,rows=[],errors=[],market=None,
                 message='Tarama başlatılmadı.',cutoff=None,elapsed_seconds=0,
-                version='multi-engine-f2',cancelled=False)
+                version='guardian-f3',cancelled=False)
 STATE=fresh()
 
 class Stopped(Exception): pass
@@ -154,7 +155,9 @@ def run(limit):
         def work(item):
             check()
             s,tick,minqty=item
-            return evaluate(s,candles(s,'1h',cutoff),candles(s,'4h',cutoff),btc1,btc4,tick,minqty,prices.get(s))
+            h=candles(s,'1h',cutoff)
+            row=evaluate(s,h,candles(s,'4h',cutoff),btc1,btc4,tick,minqty,prices.get(s))
+            return guardian.apply(row,h,cutoff,record='--self-test' not in sys.argv)
         jobs={pool.submit(work,s):s[0] for s in symbols}
         for fut in as_completed(jobs):
             if CANCEL.is_set():
@@ -219,7 +222,8 @@ class Handler(BaseHTTPRequestHandler):
                 data=json.loads(json.dumps(STATE if path=='/api/status' else RADAR))
                 if path=='/api/status' and data['running']: data['elapsed_seconds']=elapsed()
             return self.reply(data)
-        if path=='/health': return self.reply({'ok':True,'version':'multi-engine-f2'})
+        if path=='/api/guardian': return self.reply(guardian.status())
+        if path=='/health': return self.reply({'ok':True,'version':'guardian-f3'})
         self.reply({'error':'Bulunamadı'},404)
     def do_POST(self):
         path=urllib.parse.urlsplit(self.path).path.rstrip('/')
@@ -270,7 +274,8 @@ def self_test():
         STATE.clear(); STATE.update(fresh(),running=True)
         run(25)
         assert STATE['done']==25 and len(STATE['rows'])==25 and not STATE['errors'],(STATE['message'],STATE['errors'][:3])
-        assert all(len(r['motors'])==5 for r in STATE['rows'])
+        assert all(len(r['motors'])==5 and r['side']=='BEKLE' for r in STATE['rows'])
+        guardian.self_test()
         first_rows={r['symbol']:r for r in STATE['rows']}
         first_calls=len([c for c in calls if c[0].endswith('/klines')])
         assert first_calls==52,first_calls
@@ -294,7 +299,7 @@ def self_test():
 if __name__=='__main__':
     if '--self-test' in sys.argv: self_test(); sys.exit(0)
     server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler)
-    print('ÇETO multi-engine-f2 ready',flush=True)
+    print('ÇETO guardian-f3 ready',flush=True)
     if os.environ.get('CETO_SMOKE')=='1': start(25)
     try: server.serve_forever()
     except KeyboardInterrupt: server.server_close()
