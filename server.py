@@ -11,19 +11,37 @@ LOCK=threading.Lock(); RATE=threading.Lock(); LAST=0; STATE={'running':False,'do
 def get(base,path,**params):
     global LAST
     url=base+path+('?' + urllib.parse.urlencode(params) if params else '')
-    for attempt in range(3):
-        with RATE:
-            wait=max(0,LAST+.13-time.monotonic()); time.sleep(wait); LAST=time.monotonic()
+    for attempt in range(2):
+        while True:
+            with RATE:
+                now=time.monotonic()
+                wait=max(0,LAST+.13-now)
+                if not wait:
+                    LAST=now
+                    break
+            time.sleep(wait)
+        started=time.monotonic()
         try:
             req=urllib.request.Request(url,headers={'User-Agent':'Ceto-V12.2/1.0','Accept':'application/json'})
-            with urllib.request.urlopen(req,timeout=12) as f: return json.load(f)
+            with urllib.request.urlopen(req,timeout=6) as f:
+                result=json.load(f)
+            elapsed=time.monotonic()-started
+            if elapsed>2: print(f"Slow Binance request: {path} {params.get('symbol','')} {elapsed:.2f}s",flush=True)
+            return result
         except urllib.error.HTTPError as e:
+            print(f"Binance HTTP {e.code}: {path} {params.get('symbol','')}",flush=True)
             if e.code in (418,429):
-                with RATE: LAST=max(LAST,time.monotonic()+min(120,int(e.headers.get('Retry-After','10') or 10)))
+                try: delay=max(10,float(e.headers.get('Retry-After','60')))
+                except (ValueError,TypeError): delay=60
+                with RATE: LAST=max(LAST,time.monotonic()+delay)
+                if e.code==418 or delay>60:
+                    raise RuntimeError(f'Binance hız sınırı: {e.code}; bekleme {delay:.0f}s') from e
             elif e.code<500: raise RuntimeError(f'Binance HTTP {e.code}: bölgesel erişim / API hatası') from e
-        except (TimeoutError,urllib.error.URLError): pass
-        time.sleep(1+attempt)
+        except (TimeoutError,urllib.error.URLError) as e:
+            print(f"Binance connection failure: {path} {params.get('symbol','')} {type(e).__name__}",flush=True)
+        if attempt==0: time.sleep(1)
     raise RuntimeError('Binance bağlantısı başarısız veya hız sınırı aşıldı')
+
 F='https://fapi.binance.com'; S='https://api.binance.com'
 def candles(symbol,interval,cutoff,spot=False):
     span=3600000 if interval=='1h' else 14400000
@@ -55,7 +73,12 @@ def run(limit):
         with LOCK: STATE.update(total=len(syms),market=m,cutoff=cutoff,message='Tarama sürüyor')
         def work(item):
             s,tick,minqty=item
-            return scan(s,candles(s,'1h',cutoff),candles(s,'4h',cutoff),btc4,tick,minqty)
+            started=time.monotonic()
+            try:
+                return scan(s,candles(s,'1h',cutoff),candles(s,'4h',cutoff),btc4,tick,minqty)
+            finally:
+                elapsed=time.monotonic()-started
+                if elapsed>3: print(f'Slow scan symbol: {s} {elapsed:.2f}s',flush=True)
         with ThreadPoolExecutor(max_workers=8) as pool:
             jobs={pool.submit(work,s):s[0] for s in syms}
             for fut in as_completed(jobs):
