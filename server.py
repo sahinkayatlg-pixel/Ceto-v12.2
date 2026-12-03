@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from engine import bars, indicators, market, scan
 from pump_radar import run_radar, initial_state
+from multi_engine import evaluate
 
 ROOT=Path(__file__).resolve().parent
 F='https://fapi.binance.com'; S='https://api.binance.com'
@@ -22,7 +23,7 @@ RADAR=initial_state()
 def fresh():
     return dict(running=False,done=0,total=0,rows=[],errors=[],market=None,
                 message='Tarama başlatılmadı.',cutoff=None,elapsed_seconds=0,
-                version='scanner-v2',cancelled=False)
+                version='multi-engine-f2',cancelled=False)
 STATE=fresh()
 
 class Stopped(Exception): pass
@@ -132,8 +133,10 @@ def run(limit):
             fs={x['filterType']:x for x in s['filters']}
             if 'PRICE_FILTER' in fs and 'LOT_SIZE' in fs:
                 symbols.append((s['symbol'],float(fs['PRICE_FILTER']['tickSize']),float(fs['LOT_SIZE']['minQty'])))
+        ticks=get(F,'/fapi/v1/ticker/24hr')
+        vols={x['symbol']:float(x['quoteVolume']) for x in ticks}
+        prices={x['symbol']:float(x['lastPrice']) for x in ticks if x.get('lastPrice')}
         if limit:
-            vols={x['symbol']:float(x['quoteVolume']) for x in get(F,'/fapi/v1/ticker/24hr')}
             symbols.sort(key=lambda x:(-vols.get(x[0],0),x[0]))
             symbols=symbols[:limit]
         else: symbols.sort()
@@ -151,7 +154,7 @@ def run(limit):
         def work(item):
             check()
             s,tick,minqty=item
-            return scan(s,candles(s,'1h',cutoff),candles(s,'4h',cutoff),btc4,tick,minqty)
+            return evaluate(s,candles(s,'1h',cutoff),candles(s,'4h',cutoff),btc1,btc4,tick,minqty,prices.get(s))
         jobs={pool.submit(work,s):s[0] for s in symbols}
         for fut in as_completed(jobs):
             if CANCEL.is_set():
@@ -216,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                 data=json.loads(json.dumps(STATE if path=='/api/status' else RADAR))
                 if path=='/api/status' and data['running']: data['elapsed_seconds']=elapsed()
             return self.reply(data)
-        if path=='/health': return self.reply({'ok':True,'version':'scanner-v2'})
+        if path=='/health': return self.reply({'ok':True,'version':'multi-engine-f2'})
         self.reply({'error':'Bulunamadı'},404)
     def do_POST(self):
         path=urllib.parse.urlsplit(self.path).path.rstrip('/')
@@ -256,7 +259,7 @@ def self_test():
         if path.endswith('/time'): return {'serverTime':cutoff+1000}
         if path.endswith('/exchangeInfo'):
             return {'symbols':[dict(symbol=f'TEST{i}USDT',status='TRADING',contractType='PERPETUAL',quoteAsset='USDT',filters=[dict(filterType='PRICE_FILTER',tickSize='.01'),dict(filterType='LOT_SIZE',minQty='.001')]) for i in range(25)]}
-        if path.endswith('/ticker/24hr'): return [dict(symbol=f'TEST{i}USDT',quoteVolume=str(i)) for i in range(25)]
+        if path.endswith('/ticker/24hr'): return [dict(symbol=f'TEST{i}USDT',quoteVolume=str(i),lastPrice='100') for i in range(25)]
         span=3600000 if p['interval']=='1h' else 14400000
         end=p['endTime']+1
         n=p['limit']
@@ -267,6 +270,7 @@ def self_test():
         STATE.clear(); STATE.update(fresh(),running=True)
         run(25)
         assert STATE['done']==25 and len(STATE['rows'])==25 and not STATE['errors'],STATE['message']
+        assert all(len(r['motors'])==5 for r in STATE['rows'])
         first_rows={r['symbol']:r for r in STATE['rows']}
         first_calls=len([c for c in calls if c[0].endswith('/klines')])
         assert first_calls==52,first_calls
@@ -283,14 +287,14 @@ def self_test():
         CANCEL.set()
         try: candles('TEST0USDT','1h',cutoff); raise AssertionError('cancel not checked')
         except Stopped: pass
-        print('SELFTEST PASS: 25 symbols, same-hour identical results, no duplicate requests, exact incremental window, cancellation',flush=True)
+        print('SELFTEST PASS F2: five motor evaluations per symbol, 25 symbols, same-hour identical results, no duplicate requests, exact incremental window, cancellation',flush=True)
     finally:
         get=real_get; CACHE.clear(); CANCEL.clear()
 
 if __name__=='__main__':
     if '--self-test' in sys.argv: self_test(); sys.exit(0)
     server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler)
-    print('ÇETO scanner-v2 ready',flush=True)
+    print('ÇETO multi-engine-f2 ready',flush=True)
     if os.environ.get('CETO_SMOKE')=='1': start(25)
     try: server.serve_forever()
     except KeyboardInterrupt: server.server_close()
