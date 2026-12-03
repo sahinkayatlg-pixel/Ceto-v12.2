@@ -1,0 +1,826 @@
+{
+  "full": {
+    "F2": {
+      "all": {
+        "n": 217,
+        "net": -167.02,
+        "wins": 78,
+        "wr": 35.94,
+        "pf": 0.58,
+        "dd": 194.02,
+        "long": 115,
+        "longNet": -49.99,
+        "short": 102,
+        "shortNet": -117.04
+      },
+      "equity": 32.98,
+      "marginBlocked": 639,
+      "minEquity": 32.98,
+      "test": {
+        "n": 75,
+        "net": 71.35,
+        "wins": 42,
+        "wr": 56,
+        "pf": 1.9,
+        "dd": 17.92,
+        "long": 6,
+        "longNet": -0.09,
+        "short": 69,
+        "shortNet": 71.44
+      },
+      "testEquity": 271.35
+    },
+    "F8": {
+      "all": {
+        "n": 232,
+        "net": -167.42,
+        "wins": 84,
+        "wr": 36.21,
+        "pf": 0.6,
+        "dd": 194.42,
+        "long": 126,
+        "longNet": -54.26,
+        "short": 106,
+        "shortNet": -113.16
+      },
+      "equity": 32.58,
+      "marginBlocked": 721,
+      "minEquity": 32.58,
+      "test": {
+        "n": 76,
+        "net": 76.14,
+        "wins": 42,
+        "wr": 55.26,
+        "pf": 1.95,
+        "dd": 18.07,
+        "long": 6,
+        "longNet": -0.09,
+        "short": 70,
+        "shortNet": 76.23
+      },
+      "testEquity": 276.14
+    }
+  },
+  "rolling": {
+    "start": "2026-09-01T17:00:00.000Z",
+    "split": "2026-11-03T17:00:00.000Z",
+    "results": {
+      "F2_baseline": {
+        "trainValidation": {
+          "n": 166,
+          "net": -48.05,
+          "wins": 65,
+          "wr": 39.16,
+          "pf": 0.83,
+          "dd": 99.5,
+          "long": 94,
+          "longNet": -27.21,
+          "short": 72,
+          "shortNet": -20.85
+        },
+        "test": {
+          "n": 75,
+          "net": 71.35,
+          "wins": 42,
+          "wr": 56,
+          "pf": 1.9,
+          "dd": 17.92,
+          "long": 6,
+          "longNet": -0.09,
+          "short": 69,
+          "shortNet": 71.44
+        },
+        "earlyEquity": 151.95,
+        "testEquity": 271.35,
+        "byMotor": {
+          "PULLBACK": {
+            "n": 54,
+            "net": 71.58,
+            "wins": 36,
+            "wr": 66.67,
+            "pf": 2.28,
+            "dd": 17.92,
+            "long": 3,
+            "longNet": -3.93,
+            "short": 51,
+            "shortNet": 75.52
+          },
+          "SWEEP": {
+            "n": 11,
+            "net": -3.64,
+            "wins": 3,
+            "wr": 27.27,
+            "pf": 0.78,
+            "dd": 15.37,
+            "long": 3,
+            "longNet": 3.84,
+            "short": 8,
+            "shortNet": -7.47
+          },
+          "RETEST": {
+            "n": 1,
+            "net": 1.31,
+            "wins": 1,
+            "wr": 100,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 1,
+            "shortNet": 1.31
+          },
+          "MOMENTUM": {
+            "n": 3,
+            "net": 5.75,
+            "wins": 1,
+            "wr": 33.33,
+            "pf": 4.08,
+            "dd": 1.86,
+            "long": 0,
+            "longNet": 0,
+            "short": 3,
+            "shortNet": 5.75
+          },
+          "RANGE": {
+            "n": 6,
+            "net": -3.66,
+            "wins": 1,
+            "wr": 16.67,
+            "pf": 0.24,
+            "dd": 3.66,
+            "long": 0,
+            "longNet": 0,
+            "short": 6,
+            "shortNet": -3.66
+          },
+          "SWEEP_CONFIRM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RECLAIM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "IGNITION": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          }
+        }
+      },
+      "F8_baseline": {
+        "trainValidation": {
+          "n": 169,
+          "net": -75.91,
+          "wins": 64,
+          "wr": 37.87,
+          "pf": 0.75,
+          "dd": 123.79,
+          "long": 96,
+          "longNet": -52.29,
+          "short": 73,
+          "shortNet": -23.62
+        },
+        "test": {
+          "n": 76,
+          "net": 76.14,
+          "wins": 42,
+          "wr": 55.26,
+          "pf": 1.95,
+          "dd": 18.07,
+          "long": 6,
+          "longNet": -0.09,
+          "short": 70,
+          "shortNet": 76.23
+        },
+        "earlyEquity": 124.09,
+        "testEquity": 276.14,
+        "byMotor": {
+          "PULLBACK": {
+            "n": 48,
+            "net": 74.34,
+            "wins": 33,
+            "wr": 68.75,
+            "pf": 2.63,
+            "dd": 11.25,
+            "long": 3,
+            "longNet": -3.93,
+            "short": 45,
+            "shortNet": 78.27
+          },
+          "SWEEP": {
+            "n": 10,
+            "net": -1.69,
+            "wins": 3,
+            "wr": 30,
+            "pf": 0.88,
+            "dd": 13.43,
+            "long": 3,
+            "longNet": 3.84,
+            "short": 7,
+            "shortNet": -5.53
+          },
+          "RETEST": {
+            "n": 1,
+            "net": 1.31,
+            "wins": 1,
+            "wr": 100,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 1,
+            "shortNet": 1.31
+          },
+          "MOMENTUM": {
+            "n": 3,
+            "net": 5.75,
+            "wins": 1,
+            "wr": 33.33,
+            "pf": 4.08,
+            "dd": 1.86,
+            "long": 0,
+            "longNet": 0,
+            "short": 3,
+            "shortNet": 5.75
+          },
+          "RANGE": {
+            "n": 5,
+            "net": -4.8,
+            "wins": 0,
+            "wr": 0,
+            "pf": 0,
+            "dd": 4.8,
+            "long": 0,
+            "longNet": 0,
+            "short": 5,
+            "shortNet": -4.8
+          },
+          "SWEEP_CONFIRM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RECLAIM": {
+            "n": 3,
+            "net": -3.36,
+            "wins": 1,
+            "wr": 33.33,
+            "pf": 0.41,
+            "dd": 5.74,
+            "long": 0,
+            "longNet": 0,
+            "short": 3,
+            "shortNet": -3.36
+          },
+          "IGNITION": {
+            "n": 6,
+            "net": 4.6,
+            "wins": 3,
+            "wr": 50,
+            "pf": 1.61,
+            "dd": 5.21,
+            "long": 0,
+            "longNet": 0,
+            "short": 6,
+            "shortNet": 4.6
+          }
+        }
+      },
+      "Rolling60_F2": {
+        "trainValidation": {
+          "n": 30,
+          "net": -21.24,
+          "wins": 11,
+          "wr": 36.67,
+          "pf": 0.65,
+          "dd": 33.01,
+          "long": 18,
+          "longNet": -24.01,
+          "short": 12,
+          "shortNet": 2.76
+        },
+        "test": {
+          "n": 44,
+          "net": 54.07,
+          "wins": 26,
+          "wr": 59.09,
+          "pf": 2.08,
+          "dd": 17.92,
+          "long": 0,
+          "longNet": 0,
+          "short": 44,
+          "shortNet": 54.07
+        },
+        "earlyEquity": 178.76,
+        "testEquity": 254.07,
+        "byMotor": {
+          "PULLBACK": {
+            "n": 34,
+            "net": 48.8,
+            "wins": 23,
+            "wr": 67.65,
+            "pf": 2.42,
+            "dd": 17.92,
+            "long": 0,
+            "longNet": 0,
+            "short": 34,
+            "shortNet": 48.8
+          },
+          "SWEEP": {
+            "n": 10,
+            "net": 5.27,
+            "wins": 3,
+            "wr": 30,
+            "pf": 1.33,
+            "dd": 10.35,
+            "long": 0,
+            "longNet": 0,
+            "short": 10,
+            "shortNet": 5.27
+          },
+          "RETEST": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "MOMENTUM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RANGE": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "SWEEP_CONFIRM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RECLAIM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "IGNITION": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          }
+        }
+      },
+      "Rolling60_F8": {
+        "trainValidation": {
+          "n": 34,
+          "net": -30.61,
+          "wins": 12,
+          "wr": 35.29,
+          "pf": 0.56,
+          "dd": 42.38,
+          "long": 18,
+          "longNet": -24.01,
+          "short": 16,
+          "shortNet": -6.6
+        },
+        "test": {
+          "n": 47,
+          "net": 56.42,
+          "wins": 27,
+          "wr": 57.45,
+          "pf": 2,
+          "dd": 19,
+          "long": 0,
+          "longNet": 0,
+          "short": 47,
+          "shortNet": 56.42
+        },
+        "earlyEquity": 169.39,
+        "testEquity": 256.42,
+        "byMotor": {
+          "PULLBACK": {
+            "n": 31,
+            "net": 41.72,
+            "wins": 20,
+            "wr": 64.52,
+            "pf": 2.26,
+            "dd": 17.92,
+            "long": 0,
+            "longNet": 0,
+            "short": 31,
+            "shortNet": 41.72
+          },
+          "SWEEP": {
+            "n": 9,
+            "net": 7.22,
+            "wins": 3,
+            "wr": 33.33,
+            "pf": 1.52,
+            "dd": 8.41,
+            "long": 0,
+            "longNet": 0,
+            "short": 9,
+            "shortNet": 7.22
+          },
+          "RETEST": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "MOMENTUM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RANGE": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "SWEEP_CONFIRM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RECLAIM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "IGNITION": {
+            "n": 7,
+            "net": 7.49,
+            "wins": 4,
+            "wr": 57.14,
+            "pf": 1.8,
+            "dd": 5.21,
+            "long": 0,
+            "longNet": 0,
+            "short": 7,
+            "shortNet": 7.49
+          }
+        }
+      },
+      "Rolling30_F8": {
+        "trainValidation": {
+          "n": 55,
+          "net": -50.35,
+          "wins": 19,
+          "wr": 34.55,
+          "pf": 0.56,
+          "dd": 56.56,
+          "long": 45,
+          "longNet": -29.41,
+          "short": 10,
+          "shortNet": -20.94
+        },
+        "test": {
+          "n": 55,
+          "net": 65.58,
+          "wins": 34,
+          "wr": 61.82,
+          "pf": 2.02,
+          "dd": 19.1,
+          "long": 0,
+          "longNet": 0,
+          "short": 55,
+          "shortNet": 65.58
+        },
+        "earlyEquity": 149.65,
+        "testEquity": 265.58,
+        "byMotor": {
+          "PULLBACK": {
+            "n": 48,
+            "net": 63.5,
+            "wins": 31,
+            "wr": 64.58,
+            "pf": 2.25,
+            "dd": 19.1,
+            "long": 0,
+            "longNet": 0,
+            "short": 48,
+            "shortNet": 63.5
+          },
+          "SWEEP": {
+            "n": 5,
+            "net": -5.11,
+            "wins": 1,
+            "wr": 20,
+            "pf": 0.62,
+            "dd": 8.41,
+            "long": 0,
+            "longNet": 0,
+            "short": 5,
+            "shortNet": -5.11
+          },
+          "RETEST": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "MOMENTUM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RANGE": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "SWEEP_CONFIRM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RECLAIM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "IGNITION": {
+            "n": 2,
+            "net": 7.19,
+            "wins": 2,
+            "wr": 100,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 2,
+            "shortNet": 7.19
+          }
+        }
+      },
+      "Rolling90_F8": {
+        "trainValidation": {
+          "n": 18,
+          "net": -32.01,
+          "wins": 5,
+          "wr": 27.78,
+          "pf": 0.22,
+          "dd": 37.04,
+          "long": 5,
+          "longNet": -11,
+          "short": 13,
+          "shortNet": -21.01
+        },
+        "test": {
+          "n": 32,
+          "net": 11.46,
+          "wins": 15,
+          "wr": 46.88,
+          "pf": 1.23,
+          "dd": 20.4,
+          "long": 0,
+          "longNet": 0,
+          "short": 32,
+          "shortNet": 11.46
+        },
+        "earlyEquity": 167.99,
+        "testEquity": 211.46,
+        "byMotor": {
+          "PULLBACK": {
+            "n": 12,
+            "net": 3.47,
+            "wins": 7,
+            "wr": 58.33,
+            "pf": 1.21,
+            "dd": 13.87,
+            "long": 0,
+            "longNet": 0,
+            "short": 12,
+            "shortNet": 3.47
+          },
+          "SWEEP": {
+            "n": 9,
+            "net": 7.22,
+            "wins": 3,
+            "wr": 33.33,
+            "pf": 1.52,
+            "dd": 8.41,
+            "long": 0,
+            "longNet": 0,
+            "short": 9,
+            "shortNet": 7.22
+          },
+          "RETEST": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "MOMENTUM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RANGE": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "SWEEP_CONFIRM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "RECLAIM": {
+            "n": 0,
+            "net": 0,
+            "wins": 0,
+            "wr": null,
+            "pf": null,
+            "dd": 0,
+            "long": 0,
+            "longNet": 0,
+            "short": 0,
+            "shortNet": 0
+          },
+          "IGNITION": {
+            "n": 11,
+            "net": 0.77,
+            "wins": 5,
+            "wr": 45.45,
+            "pf": 1.04,
+            "dd": 11.99,
+            "long": 0,
+            "longNet": 0,
+            "short": 11,
+            "shortNet": 0.77
+          }
+        }
+      }
+    }
+  }
+}
