@@ -6,6 +6,12 @@ H=3600000
 DB=os.getenv("CETO_DB","data/guardian_v4.sqlite")
 LOCK=threading.RLock()
 STATE={"phase":"starting","universe":0,"covered":0,"ws":0,"error":"","updated":0,"rows":[],"market":{}}
+SCAN_EVENT=threading.Event()
+SCAN_LOCK=threading.Lock()
+SCAN_REQUESTED=False
+LAST_REQUEST=0.0
+SCAN_STATUS={"status":"idle","message":"Şimdi Tara düğmesiyle başlatın.","last_scan":0,"new":0}
+PRICES={}
 FEE=.0005
 SLIP=.0002
 def now(): return int(time.time()*1000)
@@ -52,9 +58,10 @@ def evaluate(s,a,live,cutoff):
     return dict(symbol=s,side="SHORT" if d<0 else "LONG",d=d,score=score,price=live,entry=entry,sl=sl,tp1=tp1,tp2=tp2,risk_pct=100*risk/entry,room=room,wait_atr=pull,cutoff=cutoff)
 def paper_add(r):
     # One active hypothesis per symbol. All fills are simulated, not orders.
-    if r["score"]<85 or r["room"]<1 or r["risk_pct"]>4.5:return
+    if r["score"]<85 or r["room"]<1 or r["risk_pct"]>4.5 or r.get("wait_atr",0)>1 or abs(r["entry"]-r["price"])/r["price"]>.01:return False
     with LOCK,db() as c:
-        c.execute("INSERT OR IGNORE INTO paper(s,t,d,entry,sl,tp1,tp2,score,status,last) VALUES(?,?,?,?,?,?,?,?,?,?)",(r["symbol"],r["cutoff"]+H,r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],"WAIT",r["cutoff"]))
+        cur=c.execute("INSERT OR IGNORE INTO paper(s,t,d,entry,sl,tp1,tp2,score,status,last) VALUES(?,?,?,?,?,?,?,?,?,?)",(r["symbol"],r["cutoff"]+H,r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],"WAIT",r["cutoff"]))
+        return cur.rowcount==1
 def paper_advance(s):
     a=history(s)
     with LOCK,db() as c:
@@ -138,10 +145,39 @@ def ws_worker(symbols):
             app.run_forever(ping_interval=30,ping_timeout=10)
         except Exception as e:STATE["error"]=str(e)
         time.sleep(delay);delay=min(60,delay*2)
+def request_scan():
+    global SCAN_REQUESTED,LAST_REQUEST
+    with SCAN_LOCK:
+        if SCAN_REQUESTED or SCAN_STATUS["status"]=="running":
+            return False,"Tarama zaten devam ediyor."
+        if time.time()-LAST_REQUEST<90:
+            return False,"Tekrar taramak için 90 saniyelik istek sınırı var."
+        if time.time()<COOLDOWN:
+            return False,"Binance bekleme süresi etkin."
+        LAST_REQUEST=time.time()
+        SCAN_REQUESTED=True
+        SCAN_STATUS.update(status="queued",message="Tarama sıraya alındı.")
+        SCAN_EVENT.set()
+        return True,"Tarama başlatıldı."
+def fixed_signals():
+    with db() as cn:
+        active=cn.execute("SELECT s,t,d,entry,sl,tp1,tp2,score,status,last,hit,pnl FROM paper WHERE status IN ('WAIT','OPEN') ORDER BY score DESC,t,s").fetchall()
+        closed=cn.execute("SELECT s,t,d,entry,sl,tp1,tp2,score,status,last,hit,pnl FROM paper WHERE status NOT IN ('WAIT','OPEN') ORDER BY last DESC,t DESC LIMIT 10").fetchall()
+    with LOCK:prices=dict(PRICES)
+    def convert(r):
+        price=prices.get(r[0])
+        return dict(id=r[0]+":"+str(r[1]),symbol=r[0],eligible_at=r[1],side="LONG" if r[2]==1 else "SHORT",entry=r[3],sl=r[4],tp1=r[5],tp2=r[6],score=r[7],status=r[8],last_bar=r[9],hit=bool(r[10]),pnl=r[11],price=price,distance_pct=abs(price-r[3])/r[3]*100 if price else None)
+    return dict(active=[convert(r) for r in active],recent=[convert(r) for r in closed])
 def collector():
+    global SCAN_REQUESTED
     from urllib.parse import urlencode
     universe=set()
     while True:
+        with SCAN_LOCK:
+            manual=SCAN_REQUESTED
+            SCAN_REQUESTED=False
+            SCAN_EVENT.clear()
+            if manual:SCAN_STATUS.update(status="running",message="Binance adayları taranıyor…",new=0)
         try:
             if not universe:
                 ex=get("/fapi/v1/exchangeInfo")
@@ -150,39 +186,65 @@ def collector():
                 syms=sorted(universe)
                 for i in range(0,len(syms),80):threading.Thread(target=ws_worker,args=(syms[i:i+80],),daemon=True).start()
             tick=[x for x in get("/fapi/v1/ticker/24hr") if x["symbol"] in universe]
-            STATE["market"]={"up":sum(float(x["priceChangePercent"])>0 for x in tick),"down":sum(float(x["priceChangePercent"])<0 for x in tick),"total":len(tick)}
-            liquid=[x for x in tick if float(x["quoteVolume"])>=5e6]
-            def pre(x):
-                p=float(x["priceChangePercent"]);hi=float(x["highPrice"]);lo=float(x["lowPrice"]);loc=(float(x["lastPrice"])-lo)/max(1e-15,hi-lo)
-                return 2*math.log10(float(x["quoteVolume"]))+.45*min(10,abs(p))+3*(1-loc if p<0 else loc)
-            short=sorted((x for x in liquid if float(x["priceChangePercent"])<0),key=pre,reverse=True)[:28]
-            long=sorted((x for x in liquid if float(x["priceChangePercent"])>0),key=pre,reverse=True)[:12]
-            rows=[];covered=0;cutoff=now()//H*H
-            for x in short+long:
-                s=x["symbol"];a=history(s)
+            prices={x["symbol"]:float(x["lastPrice"]) for x in tick}
+            with LOCK:
+                PRICES.clear();PRICES.update(prices)
+                STATE["market"]={"up":sum(float(x["priceChangePercent"])>0 for x in tick),"down":sum(float(x["priceChangePercent"])<0 for x in tick),"total":len(tick)}
+            cutoff=now()//H*H
+            def load_bars(s):
+                a=history(s)
                 if len(a)<205 or not a or a[-1][0]!=cutoff-H or any(y[0]-b[0]!=H for b,y in zip(a,a[1:])):
                     raw=get("/fapi/v1/klines?"+urlencode(dict(symbol=s,interval="1h",limit=240,endTime=cutoff-1)))
                     store(s,[(int(b[0]),float(b[1]),float(b[2]),float(b[3]),float(b[4]),float(b[7])) for b in raw if int(b[6])<cutoff]);a=history(s)
                     time.sleep(.45)
-                if len(a)>=205 and a[-1][0]==cutoff-H and all(y[0]-b[0]==H for b,y in zip(a,a[1:])):covered+=1
-                paper_advance(s)
-                r=evaluate(s,a,float(x["lastPrice"]),cutoff)
-                if r:rows.append(r)
-            rows.sort(key=lambda r:(-r["score"],-r["room"],r["symbol"]))
-            if now()//H*H==cutoff:
-                for r in rows[:10]:paper_add(r)
-            with db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
-            with LOCK:STATE.update(phase="ready",covered=covered,selected=len(short+long),rows=rows[:10],updated=now(),error="")
+                return a
+            # Active positions remain tracked even when no new scan is requested.
+            with db() as cn:
+                active=[r[0] for r in cn.execute("SELECT s FROM paper WHERE status IN ('WAIT','OPEN')").fetchall()]
+            for s in active:
+                if s in universe:
+                    load_bars(s);paper_advance(s)
+            if manual:
+                liquid=[x for x in tick if float(x["quoteVolume"])>=5e6]
+                def pre(x):
+                    p=float(x["priceChangePercent"]);hi=float(x["highPrice"]);lo=float(x["lowPrice"]);loc=(float(x["lastPrice"])-lo)/max(1e-15,hi-lo)
+                    return 2*math.log10(float(x["quoteVolume"]))+.45*min(10,abs(p))+3*(1-loc if p<0 else loc)
+                short=sorted((x for x in liquid if float(x["priceChangePercent"])<0),key=pre,reverse=True)[:28]
+                long=sorted((x for x in liquid if float(x["priceChangePercent"])>0),key=pre,reverse=True)[:12]
+                rows=[];covered=0
+                for x in short+long:
+                    s=x["symbol"];a=load_bars(s)
+                    if len(a)>=205 and a[-1][0]==cutoff-H and all(y[0]-b[0]==H for b,y in zip(a,a[1:])):covered+=1
+                    r=evaluate(s,a,prices[s],cutoff)
+                    if r:rows.append(r)
+                rows.sort(key=lambda r:(-r["score"],-r["room"],r["symbol"]))
+                if now()//H*H!=cutoff:raise RuntimeError("Saat değişti; yeniden tara.")
+                new=0
+                # Do not force ten signals; existing active rows are never replaced.
+                for r in rows:
+                    if new>=10:break
+                    if paper_add(r):new+=1
+                with LOCK:STATE.update(covered=covered,selected=len(short+long),rows=[])
+                with SCAN_LOCK:SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal kaydedildi.",last_scan=now(),new=new)
+            with db() as cn:cn.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
+            with LOCK:STATE.update(phase="ready",updated=now(),error="")
         except Exception as e:
             STATE.update(phase="degraded",error=str(e))
+            if manual:
+                with SCAN_LOCK:SCAN_STATUS.update(status="error",message=str(e))
             print("V4 collector:",e,flush=True)
-        time.sleep(90)
-PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ÇETO Guardian V4</title><style>body{font:16px system-ui;background:#101722;color:#e5edf7;margin:20px}h1{color:#73e2ba}section{padding:15px;background:#1c2839;border-radius:12px;margin:12px 0}table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:10px;border-bottom:1px solid #334155}td:first-child,th:first-child{text-align:left}.LONG{color:#73e2ba}.SHORT{color:#ff8989}small{color:#abb8cd}.scroll{overflow:auto}</style><h1>🛡 ÇETO Guardian V4</h1><small>Deneysel • SANAL İŞLEM • Emir göndermez</small><section id="info">Veri bekleniyor</section><section class="scroll"><table><thead><tr><th>Coin</th><th>Yön</th><th>Puan</th><th>Fiyat</th><th>Giriş</th><th>SL</th><th>TP1</th><th>TP2</th><th>SL %</th></tr></thead><tbody id="rows"></tbody></table></section><section id="paper"></section><section><a href="/performance" style="color:#73e2ba;font-weight:bold">Performans merkezi →</a></section><script>const f=n=>Number(n).toPrecision(6);async function refresh(){try{let r=await fetch('/api/v4',{cache:'no-store'});let d=await r.json();let stale=!d.updated||Date.now()-d.updated>180000||d.phase!=='ready';document.getElementById('info').textContent=(stale?'VERİ ESKİ / BEKLE • ':'')+'Evren '+d.universe+' | Detay '+d.covered+'/'+(d.selected||0)+' | WS '+d.ws+' | Düşen '+(d.market.down||0)+' | Yükselen '+(d.market.up||0)+' | '+(d.error||'')+' | '+(d.updated?new Date(d.updated).toLocaleString():'');let body=document.getElementById('rows');body.replaceChildren();if(!stale)for(let a of d.rows){let tr=body.insertRow();for(let x of [a.symbol,a.side,a.score,f(a.price),f(a.entry),f(a.sl),f(a.tp1),f(a.tp2),a.risk_pct.toFixed(2)]){let td=tr.insertCell();td.textContent=x;if(x===a.side)td.className=x}}document.getElementById('paper').textContent='Sanal kayıtlar ($250 nominal, tahmini ücret/kayma): '+JSON.stringify(d.paper)+' | Fonlama dahil değil.'}catch(e){document.getElementById('info').textContent='Bağlantı hatası';document.getElementById('rows').replaceChildren()}}refresh();setInterval(refresh,10000)</script></html>"""
+        SCAN_EVENT.wait(90)
+PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ÇETO Guardian V4</title><style>body{font:16px system-ui;background:#101722;color:#e5edf7;margin:16px}h1{color:#73e2ba;font-size:24px}section{background:#1c2839;border-radius:12px;padding:14px;margin:12px 0}button{background:#73e2ba;color:#10231e;font:bold 18px system-ui;width:100%;padding:14px;border:0;border-radius:10px}button:disabled{opacity:.55}a{color:#73e2ba}small{color:#abb8cd}.trade{padding:12px;background:#101722;border-radius:9px;margin:9px 0}.head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}.grid div{overflow-wrap:anywhere}.grid b{display:block}.LONG{color:#73e2ba}.SHORT{color:#ff8989}h2{font-size:19px}</style><h1>🛡 ÇETO Guardian V4</h1><small>SANAL İŞLEM • Sabit sinyaller • Emir göndermez</small><section><button id="scan">Şimdi Tara</button><p id="scanmsg" aria-live="polite">Bağlanıyor…</p><small id="info"></small></section><section><h2>🔒 Sabit aktif sinyaller</h2><small>Giriş, yön, puan, TP ve SL değişmez. Yeni sinyaller en erken sonraki tam saatlik mumdan itibaren sanal giriş için izlenir.</small><div id="active"></div></section><section><h2>Son kapanan / sona eren sinyaller</h2><div id="recent"></div><p><a href="/performance">Performans merkezi →</a></p></section><script>const el=id=>document.getElementById(id),f=n=>n==null?'—':Number(n).toPrecision(7),labels={WAIT:'Giriş bekliyor',OPEN:'Sanal işlem açık',STOP:'Stop',TP2:'TP2',TIME:'Zaman çıkışı',EXPIRED:'Giriş süresi doldu',GAP:'Eksik veri'};let busy=false;function add(p,tag,v,cls){let x=document.createElement(tag);x.textContent=v;if(cls)x.className=cls;p.append(x);return x}function render(id,rows,fresh){let p=el(id);p.replaceChildren();if(!rows.length)add(p,'p','Kayıt yok.');for(let a of rows){let r=add(p,'div','','trade'),h=add(r,'div','','head');add(h,'b',a.symbol+' · '+a.side,a.side);add(h,'b',a.score+'/100');add(r,'p',(labels[a.status]||a.status)+(a.hit?' · TP1 görüldü':''));let g=add(r,'div','','grid');for(let [k,v] of [['Giriş',f(a.entry)],['Güncel fiyat',fresh?f(a.price):'Veri eski'],['SL',f(a.sl)],['TP1',f(a.tp1)],['TP2',f(a.tp2)],['Giriş uzaklığı',fresh&&a.distance_pct!=null?a.distance_pct.toFixed(2)+'%':'—']]){let x=add(g,'div','');add(x,'small',k);add(x,'b',v)}add(r,'p','İzlem başlangıcı: '+new Date(a.eligible_at).toLocaleString()+' · Sanal gerçekleşen: '+Number(a.pnl).toFixed(2)+' USDT')}}async function refresh(){try{let r=await fetch('/api/v4',{cache:'no-store'});if(!r.ok)throw Error(r.status);let d=await r.json(),s=d.scan;busy=s.status==='running'||s.status==='queued';el('scan').disabled=busy;el('scan').textContent=busy?'Taranıyor…':'Şimdi Tara';el('scanmsg').textContent=s.message+(s.last_scan?' | Son tarama '+new Date(s.last_scan).toLocaleTimeString():'');let fresh=d.phase==='ready'&&Date.now()-d.updated<180000;el('info').textContent=(fresh?'':'VERİ ESKİ / BEKLE · ')+'Evren '+d.universe+' · Detay '+d.covered+'/'+(d.selected||0)+' · WS '+d.ws+(d.error?' · '+d.error:'');render('active',d.fixed.active,fresh);render('recent',d.fixed.recent,fresh)}catch(e){el('info').textContent='Bağlantı hatası; gösterilen seviyeler güncel olmayabilir.';el('scan').disabled=false}}el('scan').onclick=async()=>{if(busy)return;el('scan').disabled=true;try{let r=await fetch('/api/scan',{method:'POST'}),d=await r.json();el('scanmsg').textContent=d.message;if(d.ok)await refresh();else el('scan').disabled=false}catch(e){el('scanmsg').textContent='Tarama isteği başarısız';el('scan').disabled=false}};refresh();setInterval(refresh,5000)</script></html>"""
 PERF_PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Guardian Performans</title><style>body{background:#101722;color:#e5edf7;font:16px system-ui;margin:16px}h1{font-size:25px;color:#73e2ba}a{color:#73e2ba}section{background:#1c2839;padding:14px;border-radius:12px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.tile{background:#101722;padding:10px;border-radius:8px}.tile b{display:block;font-size:21px}small{color:#abb8cd}.trade{border-bottom:1px solid #334155;padding:9px 0;overflow-wrap:anywhere}select{background:#101722;color:#fff;padding:8px}</style><h1>🛡 Guardian Performans</h1><a href="/">← Canlı tarama</a><section><small>Sanal işlem • 250 USDT nominal • Tahmini komisyon/kayma dahil, funding hariç</small><p><select id="period"><option value="all">Tümü</option><option value="1d">24 saat</option><option value="7d">7 gün</option><option value="30d">30 gün</option></select></p><div id="metrics" class="grid"></div><p id="status"></p></section><section><h2>Yön ve puan analizi</h2><div id="groups"></div></section><section><h2>Son 100 kayıt</h2><div id="ledger"></div></section><script>let perf=null;const el=id=>document.getElementById(id),money=n=>(n>0?'+':'')+Number(n).toFixed(2)+' USD',num=n=>Number(n).toPrecision(6),rate=m=>m.win_rate===null?'Henüz yok':m.win_rate+'%';function append(parent,tag,value,cls){let e=document.createElement(tag);e.textContent=value;if(cls)e.className=cls;parent.append(e);return e}function render(){if(!perf)return;let m=perf.periods[el('period').value],p=el('metrics');p.replaceChildren();for(let [k,v] of [['Net kâr',money(m.net)],['Başarı',rate(m)],['Kapanan',m.closed],['Kazanç / zarar',m.wins+' / '+m.losses],['Bekleyen / açık',m.waiting+' / '+m.open],['TP1 / TP2',m.tp1+' / '+m.tp2],['Stop',m.stop],['TP1 sonrası stop',m.stop_after_tp1],['Süre doldu / eksik',m.expired+' / '+m.gap],['Kâr faktörü',m.profit_factor??'—']]){let t=append(p,'div','','tile');append(t,'small',k);append(t,'b',v)}let g=el('groups');g.replaceChildren();for(let [k,v] of Object.entries({...perf.sides,...perf.bands}))append(g,'p',k+' | '+v.closed+' kapanan | '+rate(v)+' | '+money(v.net));let l=el('ledger');l.replaceChildren();for(let r of perf.recent)append(l,'div',r.symbol+' · '+(r.direction===1?'LONG':'SHORT')+' · '+r.score+' · '+r.status+' | '+money(r.pnl)+' | Giriş '+num(r.entry)+' | SL '+num(r.sl)+' | TP1 '+num(r.tp1)+' | TP2 '+num(r.tp2),'trade');el('status').textContent='Son okuma '+new Date(perf.asof).toLocaleString()+' • Sadece kapanan işlemler başarıya dahil.'}el('period').onchange=render;async function update(){try{let r=await fetch('/api/performance',{cache:'no-store'});if(!r.ok)throw Error(r.status);perf=await r.json();render()}catch(e){el('status').textContent='Veri okunamadı: '+e.message}}update();setInterval(update,15000)</script></html>"""
 from urllib.parse import urlsplit
 def route(path):
     return urlsplit(path).path.rstrip("/") or "/"
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if route(self.path)!="/api/scan":self.send_error(404);return
+        ok,message=request_scan()
+        data=json.dumps(dict(ok=ok,message=message)).encode()
+        self.send_response(202 if ok else 429);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(data)));self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(data)
     def do_HEAD(self):
         self.respond(False)
     def do_GET(self):
@@ -192,7 +254,8 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/health":data=b'{"ok":true}';typ="application/json"
         elif path=="/api/v4":
             with LOCK:out=dict(STATE)
-            out["paper"]=stats();data=json.dumps(out,allow_nan=False).encode();typ="application/json"
+            with SCAN_LOCK:out["scan"]=dict(SCAN_STATUS)
+            out["fixed"]=fixed_signals();out["paper"]=stats();data=json.dumps(out,allow_nan=False).encode();typ="application/json"
         elif path=="/api/performance":data=json.dumps(performance(),allow_nan=False).encode();typ="application/json"
         elif path=="/performance":data=PERF_PAGE.encode();typ="text/html; charset=utf-8"
         elif path=="/":data=PAGE.encode();typ="text/html; charset=utf-8"
@@ -222,6 +285,13 @@ def selftest():
             with db() as cn:
                 for i,(st,p,hit) in enumerate((("TP2",10,1),("STOP",-5,0),("OPEN",2,1),("WAIT",0,0),("GAP",1,1),("EXPIRED",0,0))):
                     cn.execute("INSERT INTO paper VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",("TEST"+str(i),now(),1,100,95,107.5,112.5,95,st,now(),hit,p))
+            candidate=dict(symbol="LOCKTEST",cutoff=now()//H*H,d=1,entry=100,price=100,sl=98,tp1=103,tp2=105,score=95,room=2,risk_pct=2,wait_atr=0)
+            assert paper_add(candidate)
+            assert not paper_add(dict(candidate,entry=101,price=101,score=99))
+            fixed=next(x for x in fixed_signals()["active"] if x["symbol"]=="LOCKTEST")
+            assert fixed["entry"]==100 and fixed["score"]==95 and fixed["tp2"]==105
+            assert not paper_add(dict(candidate,symbol="FAR",price=95))
+            with db() as cn:cn.execute("DELETE FROM paper WHERE s=?",("LOCKTEST",))
             m=performance()["periods"]["all"]
             assert m["closed"]==2 and m["win_rate"]==50 and m["net"]==5 and m["profit_factor"]==2 and m["tp1"]==1 and m["open"]==1 and m["gap"]==1
     finally:
