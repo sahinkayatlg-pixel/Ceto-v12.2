@@ -1,1 +1,6 @@
 # Ceto-v12.2
+### Guardian F4 · paper-only operations
+- Default scope: 20 monitored contracts. A manual scan on the Free plan is an on-demand test, not an hourly forward test. The app exposes the last observed close, recent coverage, missing coin-hours, settlement counts, and seed-versus-paper evidence at `/api/guardian`.
+- The Binance client observes Retry-After on HTTP 418/429, persists the cooldown alongside the ledger where possible, and refuses new scans until the suggested wait ends. An optional UNIX-seconds `CETO_FAPI_RETRY_UNTIL` carries a known outstanding Futures retry deadline across a migration. Do not switch providers/hosts to bypass an active ban.
+- For unattended scanning on Render, attach a persistent disk to a single always-on instance, set `CETO_GUARDIAN_DISK` to its mount path and `CETO_AUTO_SCAN=1`. The in-process scheduler scans the 20-contract cohort after each hour closes only when it detects the disk. Keep the ledger and cooldown under that mount. Missing hours remain gaps instead of simulated observations. This is still a paper test, not a trading service.
+- Verification without Binance or a hosted deployment: `python -m unittest test_guardian_f4 test_pump_radar -v` and `python server.py --self-test`.

@@ -11,7 +11,10 @@ LOCK=threading.RLock()
 ROOT=Path(__file__).resolve().parent
 SEED=json.loads((ROOT/'guardian_seed.json').read_text())
 SYMBOLS=set(SEED['symbols'])
-PATH=Path(os.environ.get('CETO_GUARDIAN_STATE','/tmp/ceto_guardian_state.json'))
+DISK=os.environ.get('CETO_GUARDIAN_DISK')
+PATH=Path(os.environ.get('CETO_GUARDIAN_STATE', str(Path(DISK)/'guardian.json') if DISK else '/tmp/ceto_guardian_state.json'))
+def persistent():
+    return bool(DISK and PATH.resolve().is_relative_to(Path(DISK).resolve()) and Path(DISK).is_mount())
 
 def metrics(trades,m,d,asof):
     a=sorted((x for x in trades if x['m']==m and x['d']==d and asof-60*DAY<=x['t'] and x['end']<asof),key=lambda x:(x['end'],x['s']))
@@ -30,15 +33,19 @@ def load():
     try:
         x=json.loads(PATH.read_text())
         if x.get('version')==1 and x.get('seed_asof')==SEED['asof'] and x.get('mode')=='PAPER_ONLY': return x
-    except (OSError,ValueError,TypeError): pass
-    return initial()
+    except FileNotFoundError: return initial()
+    except (OSError,ValueError,TypeError,AttributeError): pass
+    return dict(initial(),storage_error=True,read_only=True)
+
 STATE=load()
 def save():
+    if STATE.get('read_only'): return
     try:
         PATH.parent.mkdir(parents=True,exist_ok=True)
         tmp=PATH.with_suffix('.tmp')
         tmp.write_text(json.dumps(STATE,separators=(',',':'),allow_nan=False))
         os.replace(tmp,PATH)
+        STATE.pop('storage_error',None)
     except (OSError,ValueError):
         # The service remains paper-only even if local persistence fails.
         STATE['storage_error']=True
@@ -109,7 +116,7 @@ def apply(row,h,cutoff,record=True):
                     STATE['gaps']+=max(0,(cutoff-SEED['asof'])//HOUR-1)
                 else: STATE['gaps']+=max(0,(cutoff-prev)//HOUR-1)
                 STATE['last_seen'][s]=cutoff
-        asof=cutoff//DAY*DAY
+        asof=cutoff
         for m,arr in row.get('motors',{}).items():
             for x in arr:
                 d=1 if x['side']=='LONG' else -1
@@ -148,8 +155,10 @@ def apply(row,h,cutoff,record=True):
 def status(asof=None):
     with LOCK:
         now=int(time.time()*1000) if asof is None else asof
-        cutoff=now//DAY*DAY
-        return dict(mode='PAPER_ONLY',seed_asof=SEED['asof'],asof=cutoff,cohort=sorted(SYMBOLS),observed=len(STATE['last_seen']),fresh=sum(t>=now-HOUR*2 for t in STATE['last_seen'].values()),gaps=STATE['gaps'],paper_open=len(STATE['open']),paper_pending=len(STATE['pending']),paper_closed=sum(x.get('source')=='paper' for x in STATE['trades']),storage='ephemeral',storage_error=STATE.get('storage_error',False),motors=[metrics(STATE['trades'],m,d,cutoff) for m in MOTORS for d in (1,-1)])
+        cutoff=now//HOUR*HOUR
+        last=max(STATE['last_seen'].values(),default=None)
+        paper=sum(x.get('source')=='paper' for x in STATE['trades'])
+        return dict(mode='PAPER_ONLY',seed_asof=SEED['asof'],asof=cutoff,cohort=sorted(SYMBOLS),observed=len(STATE['last_seen']),fresh=sum(t>=now-HOUR*2 for t in STATE['last_seen'].values()),gaps=STATE['gaps'],paper_open=len(STATE['open']),paper_pending=len(STATE['pending']),paper_closed=paper,last_observed=last,evidence='seed_only' if not last else 'seed_and_paper' if paper else 'observed_no_settled_trades',storage='persistent' if persistent() else 'ephemeral',storage_error=STATE.get('storage_error',False),motors=[dict(metrics(STATE['trades'],m,d,cutoff),paper_n=metrics([x for x in STATE['trades'] if x.get('source')=='paper'],m,d,cutoff)['n']) for m in MOTORS for d in (1,-1)])
 
 def self_test():
     global STATE

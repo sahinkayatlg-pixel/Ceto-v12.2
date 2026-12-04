@@ -1,4 +1,5 @@
 """ÇETO scanner v2: bounded requests, compact exact-window cache, cancellation."""
+from email.utils import parsedate_to_datetime
 import os, sys, json, time, threading, http.client, urllib.parse, zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -16,6 +17,62 @@ CANCEL=threading.Event()
 LOCAL=threading.local()
 NEXT=0.0
 BLOCKED={}
+COOLDOWN=guardian.PATH.with_name('binance-cooldown.json')
+META={}
+VERSION='guardian-f4'
+AUTO=os.environ.get('CETO_AUTO_SCAN','0')=='1'
+LAST_START=0.0
+MIN_RETRY=60
+
+def restore_cooldown():
+    try:
+        blocks=json.loads(COOLDOWN.read_text())
+        for host,until in blocks.items():
+            if isinstance(until,(int,float)) and time.time()<until<float('inf'): BLOCKED[host]=float(until)
+    except (OSError,ValueError,TypeError,AttributeError): pass
+    # Carry an already observed upstream retry deadline over a migration/restart.
+    value=os.environ.get('CETO_FAPI_RETRY_UNTIL','')
+    try:
+        if time.time()<float(value)<float('inf'): BLOCKED['fapi.binance.com']=max(BLOCKED.get('fapi.binance.com',0),float(value))
+    except ValueError: pass
+
+def set_block(host,delay):
+    with RATE:
+        BLOCKED[host]=max(BLOCKED.get(host,0),time.time()+delay)
+        try:
+            COOLDOWN.parent.mkdir(parents=True,exist_ok=True)
+            tmp=COOLDOWN.with_suffix('.tmp')
+            tmp.write_text(json.dumps(BLOCKED))
+            os.replace(tmp,COOLDOWN)
+        except OSError as exc: print('Binance cooldown storage:',type(exc).__name__,flush=True)
+
+def retry_delay(value,status,now=None):
+    now=time.time() if now is None else now
+    try:
+        seconds=float(value)
+        if not 0 <= seconds < float('inf'): raise ValueError()
+        return max(MIN_RETRY,seconds)
+    except (ValueError,TypeError):
+        try: return max(MIN_RETRY,parsedate_to_datetime(value).timestamp()-now)
+        except (TypeError,ValueError,OverflowError): return 3600 if status==418 else MIN_RETRY
+
+def blocked_until():
+    with RATE:
+        now=time.time()
+        return max((int(x)+1 for x in BLOCKED.values() if x>now),default=None)
+
+def data_status():
+    until=blocked_until()
+    return dict(retry_at=until*1000 if until else None, auto_scan=AUTO and guardian.persistent())
+
+def exchange_meta(base,path,ttl):
+    key=(base,path)
+    old=META.get(key)
+    if old and old[0]>time.monotonic(): return old[1]
+    result=get(base,path)
+    META[key]=(time.monotonic()+ttl,result)
+    return result
+
 CACHE={}
 WORKERS=10
 STARTED=0.0
@@ -24,7 +81,7 @@ RADAR=initial_state()
 def fresh():
     return dict(running=False,done=0,total=0,rows=[],errors=[],market=None,
                 message='Tarama başlatılmadı.',cutoff=None,elapsed_seconds=0,
-                version='guardian-f3',cancelled=False)
+                version=VERSION,cancelled=False)
 STATE=fresh()
 
 class Stopped(Exception): pass
@@ -39,13 +96,13 @@ def reserve(host):
         check()
         with RATE:
             now=time.monotonic()
-            if now<BLOCKED.get(host,0):
+            if time.time()<BLOCKED.get(host,0):
                 raise RateLimited('Binance hız sınırı; tekrar denemeden önce bekleyin')
             wait=max(0,NEXT-now)
             if wait==0:
-                NEXT=now+.15
+                NEXT=now+.35
                 return
-        CANCEL.wait(min(wait,.15))
+        CANCEL.wait(min(wait,.35))
 
 def connection(host):
     if not hasattr(LOCAL,'connections'): LOCAL.connections={}
@@ -70,6 +127,7 @@ def get(base,path,**params):
             res=conn.getresponse()
             status=res.status
             retry=res.getheader('Retry-After')
+            used=res.getheader('X-MBX-USED-WEIGHT-1M')
             encoding=res.getheader('Content-Encoding')
             body=res.read(8_000_001)
             if len(body)>8_000_000:
@@ -77,13 +135,14 @@ def get(base,path,**params):
                 raise RuntimeError('Binance yanıtı çok büyük')
             if res.will_close: disconnect(host)
             if status in (418,429):
-                try: delay=max(60,float(retry))
-                except (TypeError,ValueError): delay=300 if status==418 else 60
-                with RATE: BLOCKED[host]=max(BLOCKED.get(host,0),time.monotonic()+delay)
+                delay=retry_delay(retry,status)
+                set_block(host,delay)
                 print(f'Binance limit {status} {host}; cooldown={delay:.0f}s',flush=True)
                 raise RateLimited(f'Binance HTTP {status}; hız sınırı, {delay:.0f}s bekleme')
             if status>=500: raise OSError(f'HTTP {status}')
             if status!=200: raise RuntimeError(f'Binance HTTP {status}: {path}')
+            # Leave headroom for other processes sharing the egress IP.
+            if used and used.isdigit() and int(used)>=1000: set_block(host,MIN_RETRY)
             if encoding=='gzip': body=zlib.decompress(body,16+zlib.MAX_WBITS)
             check()
             return json.loads(body)
@@ -127,14 +186,14 @@ def run(limit):
     pool=None
     try:
         cutoff=int(get(F,'/fapi/v1/time')['serverTime'])//3600000*3600000
-        info=get(F,'/fapi/v1/exchangeInfo')
+        info=exchange_meta(F,'/fapi/v1/exchangeInfo',6*3600)
         symbols=[]
         for s in info['symbols']:
             if s.get('status')!='TRADING' or s.get('contractType')!='PERPETUAL' or s.get('quoteAsset')!='USDT': continue
             fs={x['filterType']:x for x in s['filters']}
             if 'PRICE_FILTER' in fs and 'LOT_SIZE' in fs:
                 symbols.append((s['symbol'],float(fs['PRICE_FILTER']['tickSize']),float(fs['LOT_SIZE']['minQty'])))
-        ticks=get(F,'/fapi/v1/ticker/24hr')
+        ticks=exchange_meta(F,'/fapi/v1/ticker/24hr',60)
         vols={x['symbol']:float(x['quoteVolume']) for x in ticks}
         prices={x['symbol']:float(x['lastPrice']) for x in ticks if x.get('lastPrice')}
         if limit==20:
@@ -196,16 +255,27 @@ def run(limit):
         if pool: pool.shutdown(wait=True,cancel_futures=True)
         with LOCK:
             STATE.update(running=False,elapsed_seconds=elapsed())
-            print(f"SCAN V2 done={STATE['done']}/{STATE['total']} valid={len(STATE['rows'])} errors={len(STATE['errors'])} seconds={STATE['elapsed_seconds']} message={STATE['message']}",flush=True)
+            print(f"GUARDIAN done={STATE['done']}/{STATE['total']} valid={len(STATE['rows'])} errors={len(STATE['errors'])} seconds={STATE['elapsed_seconds']} message={STATE['message']}",flush=True)
 
 def start(limit):
-    global STARTED
+    global STARTED,LAST_START
     with LOCK:
-        if STATE['running'] or RADAR['running']: return False
+        if STATE['running'] or RADAR['running']: return 409,'Başka bir tarama sürüyor'
+        if blocked_until(): return 429,'Binance bekleme süresi bitmedi'
+        if time.monotonic()-LAST_START<60 and LAST_START: return 429,'Yeni tarama için 60 sn bekle'
+        LAST_START=time.monotonic()
         CANCEL.clear(); STARTED=time.monotonic()
         STATE.clear(); STATE.update(fresh(),running=True,message='Binance verileri alınıyor…')
     threading.Thread(target=run,args=(limit,),daemon=True).start()
-    return True
+    return 200,None
+
+def auto_runner():
+    while True:
+        now=time.time()
+        # Wait for official close publication; no overlapping scans or retry storms.
+        target=int((now-30)//3600)*3600+3630
+        time.sleep(max(1,target-now))
+        start(20)
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self,data,code=200,mime='application/json; charset=utf-8'):
@@ -224,8 +294,8 @@ class Handler(BaseHTTPRequestHandler):
                 data=json.loads(json.dumps(STATE if path=='/api/status' else RADAR))
                 if path=='/api/status' and data['running']: data['elapsed_seconds']=elapsed()
             return self.reply(data)
-        if path=='/api/guardian': return self.reply(guardian.status())
-        if path=='/health': return self.reply({'ok':True,'version':'guardian-f3'})
+        if path=='/api/guardian': return self.reply(dict(guardian.status(),**data_status()))
+        if path=='/health': return self.reply({'ok':True,'version':VERSION})
         self.reply({'error':'Bulunamadı'},404)
     def do_POST(self):
         path=urllib.parse.urlsplit(self.path).path.rstrip('/')
@@ -239,13 +309,16 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length',0))
             if not 0<=n<=4096: raise ValueError()
             data=json.loads(self.rfile.read(n) or b'{}')
-            limit=int(data.get('limit',25))
+            if not isinstance(data,dict): raise ValueError()
+            limit=int(data.get('limit',20))
             if limit not in (0,20,25,100): raise ValueError()
         except Exception: return self.reply({'error':'Geçersiz tarama kapsamı'},400)
         if path=='/api/scan':
-            return self.reply({'ok':True}) if start(limit) else self.reply({'error':'Başka bir tarama sürüyor'},409)
+            code,error=start(limit)
+            return self.reply({'error':error,**data_status()},code) if error else self.reply({'ok':True})
         with LOCK:
             busy=STATE['running'] or RADAR['running']
+            if blocked_until(): return self.reply({'error':'Binance bekleme süresi bitmedi',**data_status()},429)
             if not busy:
                 CANCEL.clear()
                 RADAR.clear(); RADAR.update(initial_state()); RADAR.update(running=True,message='Binance verileri alınıyor…')
@@ -301,7 +374,9 @@ def self_test():
 if __name__=='__main__':
     if '--self-test' in sys.argv: self_test(); sys.exit(0)
     server=ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT','8765'))),Handler)
-    print('ÇETO guardian-f3 ready',flush=True)
-    if os.environ.get('CETO_SMOKE')=='1': start(25)
+    restore_cooldown()
+    print('ÇETO '+VERSION+' ready',flush=True)
+    if AUTO and guardian.persistent(): threading.Thread(target=auto_runner,daemon=True).start()
+    if os.environ.get('CETO_SMOKE')=='1': start(20)
     try: server.serve_forever()
     except KeyboardInterrupt: server.server_close()
