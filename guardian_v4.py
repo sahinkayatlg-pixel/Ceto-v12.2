@@ -54,7 +54,7 @@ def paper_add(r):
     # One active hypothesis per symbol. All fills are simulated, not orders.
     if r["score"]<85 or r["room"]<1 or r["risk_pct"]>4.5:return
     with LOCK,db() as c:
-        c.execute("INSERT OR IGNORE INTO paper(s,t,d,entry,sl,tp1,tp2,score,status,last) VALUES(?,?,?,?,?,?,?,?,?,?)",(r["symbol"],r["cutoff"],r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],"WAIT",r["cutoff"]-H))
+        c.execute("INSERT OR IGNORE INTO paper(s,t,d,entry,sl,tp1,tp2,score,status,last) VALUES(?,?,?,?,?,?,?,?,?,?)",(r["symbol"],r["cutoff"]+H,r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],"WAIT",r["cutoff"]))
 def paper_advance(s):
     a=history(s)
     with LOCK,db() as c:
@@ -66,15 +66,16 @@ def paper_advance(s):
                 if ts<=last:continue
                 if ts!=last+H:status="GAP";break
                 last=ts
+                entered=False
                 if status=="WAIT":
                     if ts>=t+12*H:status="EXPIRED";break
                     if not l<=e<=h:continue
-                    status="OPEN"
+                    status="OPEN";entered=True
                 if (l<=sl if d>0 else h>=sl):
                     pnl+=gain(min(o,sl) if d>0 else max(o,sl),.5 if hit else 1);status="STOP";break
                 if not hit and (h>=tp1 if d>0 else l<=tp1):
                     # Entry candle chronology unknown: do not credit favorable exit.
-                    if ts==t or row[6]=="WAIT":break
+                    if entered:continue
                     pnl+=gain(tp1,.5);hit=1
                 if hit and (h>=tp2 if d>0 else l<=tp2):
                     pnl+=gain(tp2,.5);status="TP2";break
@@ -102,7 +103,8 @@ def ws_worker(symbols):
     delay=2
     while True:
         try:
-            url="wss://fstream.binance.com/market/stream?streams="+"/".join(s.lower()+"@kline_1h" for s in symbols)
+            from urllib.parse import quote
+            url="wss://fstream.binance.com/market/stream?streams="+"/".join(quote(s.lower(),safe="")+"@kline_1h" for s in symbols)
             def msg(ws,raw):
                 try:
                     k=json.loads(raw).get("data",{}).get("k",{})
@@ -148,7 +150,9 @@ def collector():
                 r=evaluate(s,a,float(x["lastPrice"]),cutoff)
                 if r:rows.append(r)
             rows.sort(key=lambda r:(-r["score"],-r["room"],r["symbol"]))
-            for r in rows[:10]:paper_add(r)
+            if now()//H*H==cutoff:
+                for r in rows[:10]:paper_add(r)
+            with db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
             with LOCK:STATE.update(phase="ready",covered=covered,selected=len(short+long),rows=rows[:10],updated=now(),error="")
         except Exception as e:
             STATE.update(phase="degraded",error=str(e))
