@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements-v4.txt .
+RUN pip install --no-cache-dir -r requirements-v4.txt
+COPY guardian_v4.py .
+RUN python guardian_v4.py --self-test
+ENV CETO_DB=/data/guardian_v4.sqlite PORT=10000
+EXPOSE 10000
+CMD ["python","guardian_v4.py"]
