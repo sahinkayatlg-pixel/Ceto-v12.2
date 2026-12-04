@@ -1,0 +1,12 @@
+services:
+  guardian:
+    build:
+      context: .
+      dockerfile: Dockerfile.v4
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:10000:10000'
+    volumes:
+      - guardian-data:/data
+volumes:
+  guardian-data:
