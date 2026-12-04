@@ -159,16 +159,30 @@ def collector():
             print("V4 collector:",e,flush=True)
         time.sleep(90)
 PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ÇETO Guardian V4</title><style>body{font:16px system-ui;background:#101722;color:#e5edf7;margin:20px}h1{color:#73e2ba}section{padding:15px;background:#1c2839;border-radius:12px;margin:12px 0}table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:10px;border-bottom:1px solid #334155}td:first-child,th:first-child{text-align:left}.LONG{color:#73e2ba}.SHORT{color:#ff8989}small{color:#abb8cd}.scroll{overflow:auto}</style><h1>🛡 ÇETO Guardian V4</h1><small>Deneysel • SANAL İŞLEM • Emir göndermez</small><section id="info">Veri bekleniyor</section><section class="scroll"><table><thead><tr><th>Coin</th><th>Yön</th><th>Puan</th><th>Fiyat</th><th>Giriş</th><th>SL</th><th>TP1</th><th>TP2</th><th>SL %</th></tr></thead><tbody id="rows"></tbody></table></section><section id="paper"></section><script>const f=n=>Number(n).toPrecision(6);async function refresh(){try{let r=await fetch('/api/v4',{cache:'no-store'});let d=await r.json();let stale=!d.updated||Date.now()-d.updated>180000||d.phase!=='ready';document.getElementById('info').textContent=(stale?'VERİ ESKİ / BEKLE • ':'')+'Evren '+d.universe+' | Detay '+d.covered+'/'+(d.selected||0)+' | WS '+d.ws+' | Düşen '+(d.market.down||0)+' | Yükselen '+(d.market.up||0)+' | '+(d.error||'')+' | '+(d.updated?new Date(d.updated).toLocaleString():'');let body=document.getElementById('rows');body.replaceChildren();if(!stale)for(let a of d.rows){let tr=body.insertRow();for(let x of [a.symbol,a.side,a.score,f(a.price),f(a.entry),f(a.sl),f(a.tp1),f(a.tp2),a.risk_pct.toFixed(2)]){let td=tr.insertCell();td.textContent=x;if(x===a.side)td.className=x}}document.getElementById('paper').textContent='Sanal kayıtlar ($250 nominal, tahmini ücret/kayma): '+JSON.stringify(d.paper)+' | Fonlama dahil değil.'}catch(e){document.getElementById('info').textContent='Bağlantı hatası';document.getElementById('rows').replaceChildren()}}refresh();setInterval(refresh,10000)</script></html>"""
+from urllib.parse import urlsplit
+def route(path):
+    return urlsplit(path).path.rstrip("/") or "/"
 class Handler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.respond(False)
     def do_GET(self):
-        if self.path=="/health":data=b'{"ok":true}';typ="application/json"
-        elif self.path=="/api/v4":
+        self.respond(True)
+    def respond(self,body):
+        path=route(self.path)
+        if path=="/health":data=b'{"ok":true}';typ="application/json"
+        elif path=="/api/v4":
             with LOCK:out=dict(STATE)
             out["paper"]=stats();data=json.dumps(out,allow_nan=False).encode();typ="application/json"
-        elif self.path=="/":data=PAGE.encode();typ="text/html; charset=utf-8"
+        elif path=="/":data=PAGE.encode();typ="text/html; charset=utf-8"
+        elif path=="/favicon.ico":
+            self.send_response(204);self.end_headers();return
         else:self.send_error(404);return
-        self.send_response(200);self.send_header("Content-Type",typ);self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(data)
+        self.send_response(200);self.send_header("Content-Type",typ);self.send_header("Content-Length",str(len(data)));self.send_header("Cache-Control","no-store");self.end_headers()
+        if body:self.wfile.write(data)
 def selftest():
+    assert route("/?utm_source=chatgpt.com")=="/"
+    assert route("/api/v4/?x=1")=="/api/v4"
+    assert route("/health?x=1")=="/health"
     cutoff=240*H
     a=[(i*H,200-i*.3,201-i*.3,199-i*.3,200-i*.3,1000) for i in range(240)]
     r=evaluate("TEST",a,128,cutoff)
