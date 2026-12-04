@@ -86,6 +86,25 @@ def stats():
     with db() as c:
         rows=c.execute("SELECT status,COUNT(*),SUM(pnl),SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) FROM paper GROUP BY status").fetchall()
     return {s:dict(n=n,pnl=round(p or 0,2),wins=w) for s,n,p,w in rows}
+def performance():
+    # last is the opening timestamp of the last processed hourly candle.
+    with db() as c:
+        raw=c.execute("SELECT s,t,d,entry,sl,tp1,tp2,score,status,last,hit,pnl FROM paper ORDER BY t DESC,s").fetchall()
+    def summary(rows):
+        closed=[r for r in rows if r[8] in ("STOP","TP2","TIME")]
+        wins=[r for r in closed if r[11]>0]
+        losses=[r for r in closed if r[11]<0]
+        pos=sum(r[11] for r in wins);neg=-sum(r[11] for r in losses)
+        return dict(signals=len(rows),waiting=sum(r[8]=="WAIT" for r in rows),open=sum(r[8]=="OPEN" for r in rows),expired=sum(r[8]=="EXPIRED" for r in rows),gap=sum(r[8]=="GAP" for r in rows),closed=len(closed),wins=len(wins),losses=len(losses),breakeven=len(closed)-len(wins)-len(losses),win_rate=round(100*len(wins)/len(closed),2) if closed else None,net=round(pos-neg,2),gross_profit=round(pos,2),gross_loss=round(neg,2),profit_factor=round(pos/neg,3) if neg else None,avg=round((pos-neg)/len(closed),2) if closed else None,tp1=sum(bool(r[10]) for r in closed),tp2=sum(r[8]=="TP2" for r in closed),stop=sum(r[8]=="STOP" for r in closed),stop_after_tp1=sum(r[8]=="STOP" and bool(r[10]) for r in closed),time_exit=sum(r[8]=="TIME" for r in closed))
+    ts=now()
+    periods={"all":summary(raw)}
+    for days in (1,7,30):
+        # Cohort by signal's scheduled eligibility, not by eventual outcome.
+        periods[str(days)+"d"]=summary([r for r in raw if r[1]-H>=ts-days*24*H])
+    sides={k:summary([r for r in raw if r[2]==d]) for k,d in (("LONG",1),("SHORT",-1))}
+    bands={str(lo)+"-"+str(hi):summary([r for r in raw if lo<=r[7]<=hi]) for lo,hi in ((85,89),(90,94),(95,100))}
+    keys=("symbol","eligible_at","direction","entry","sl","tp1","tp2","score","status","last_bar","tp1_hit","pnl")
+    return dict(mode="PAPER_ONLY",nominal=250,fee=FEE,slippage=SLIP,funding_included=False,asof=ts,periods=periods,sides=sides,bands=bands,recent=[dict(zip(keys,r)) for r in raw[:100]])
 COOLDOWN=0
 def get(path):
     global COOLDOWN
@@ -158,7 +177,7 @@ def collector():
             STATE.update(phase="degraded",error=str(e))
             print("V4 collector:",e,flush=True)
         time.sleep(90)
-PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ÇETO Guardian V4</title><style>body{font:16px system-ui;background:#101722;color:#e5edf7;margin:20px}h1{color:#73e2ba}section{padding:15px;background:#1c2839;border-radius:12px;margin:12px 0}table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:10px;border-bottom:1px solid #334155}td:first-child,th:first-child{text-align:left}.LONG{color:#73e2ba}.SHORT{color:#ff8989}small{color:#abb8cd}.scroll{overflow:auto}</style><h1>🛡 ÇETO Guardian V4</h1><small>Deneysel • SANAL İŞLEM • Emir göndermez</small><section id="info">Veri bekleniyor</section><section class="scroll"><table><thead><tr><th>Coin</th><th>Yön</th><th>Puan</th><th>Fiyat</th><th>Giriş</th><th>SL</th><th>TP1</th><th>TP2</th><th>SL %</th></tr></thead><tbody id="rows"></tbody></table></section><section id="paper"></section><script>const f=n=>Number(n).toPrecision(6);async function refresh(){try{let r=await fetch('/api/v4',{cache:'no-store'});let d=await r.json();let stale=!d.updated||Date.now()-d.updated>180000||d.phase!=='ready';document.getElementById('info').textContent=(stale?'VERİ ESKİ / BEKLE • ':'')+'Evren '+d.universe+' | Detay '+d.covered+'/'+(d.selected||0)+' | WS '+d.ws+' | Düşen '+(d.market.down||0)+' | Yükselen '+(d.market.up||0)+' | '+(d.error||'')+' | '+(d.updated?new Date(d.updated).toLocaleString():'');let body=document.getElementById('rows');body.replaceChildren();if(!stale)for(let a of d.rows){let tr=body.insertRow();for(let x of [a.symbol,a.side,a.score,f(a.price),f(a.entry),f(a.sl),f(a.tp1),f(a.tp2),a.risk_pct.toFixed(2)]){let td=tr.insertCell();td.textContent=x;if(x===a.side)td.className=x}}document.getElementById('paper').textContent='Sanal kayıtlar ($250 nominal, tahmini ücret/kayma): '+JSON.stringify(d.paper)+' | Fonlama dahil değil.'}catch(e){document.getElementById('info').textContent='Bağlantı hatası';document.getElementById('rows').replaceChildren()}}refresh();setInterval(refresh,10000)</script></html>"""
+PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ÇETO Guardian V4</title><style>body{font:16px system-ui;background:#101722;color:#e5edf7;margin:20px}h1{color:#73e2ba}section{padding:15px;background:#1c2839;border-radius:12px;margin:12px 0}table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:10px;border-bottom:1px solid #334155}td:first-child,th:first-child{text-align:left}.LONG{color:#73e2ba}.SHORT{color:#ff8989}small{color:#abb8cd}.scroll{overflow:auto}.metricgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0}.metricgrid div,.trade{background:#101722;border-radius:8px;padding:10px}.metricgrid b{display:block;font-size:20px;margin-top:4px}.trade{margin:8px 0;overflow-wrap:anywhere}select{background:#101722;color:#e5edf7;padding:8px;border:1px solid #64748b;border-radius:8px}h2{font-size:20px}h3{font-size:16px}</style><h1>🛡 ÇETO Guardian V4</h1><small>Deneysel • SANAL İŞLEM • Emir göndermez</small><section id="info">Veri bekleniyor</section><section class="scroll"><table><thead><tr><th>Coin</th><th>Yön</th><th>Puan</th><th>Fiyat</th><th>Giriş</th><th>SL</th><th>TP1</th><th>TP2</th><th>SL %</th></tr></thead><tbody id="rows"></tbody></table></section><section id="paper"></section><section><h2>Performans merkezi</h2><select id="period"><option value="all">Tüm kayıtlar</option><option value="1d">Son 24 saat</option><option value="7d">Son 7 gün</option><option value="30d">Son 30 gün</option></select><div id="metrics" class="metricgrid"></div><small>Yalnızca kapanan sanal işlemler başarı oranına dahil. Bekleyen, açık, süresi dolan ve eksik veri ayrı tutulur. 250 USDT nominal, ücret ve kayma tahmini dahil, fonlama hariç.</small><h3>Yön ve puan analizi (tüm kayıtlar)</h3><div id="groups"></div><h3>Son 100 kayıt</h3><div id="ledger"></div></section><script>const f=n=>Number(n).toPrecision(6);let perf=null;function block(parent,label,value){let b=document.createElement('div');let s=document.createElement('small');s.textContent=label;let n=document.createElement('b');n.textContent=value;b.append(s,n);parent.append(b)}const cash=n=>(n>0?'+':'')+Number(n).toFixed(2)+' try{let r=await fetch('/api/v4',{cache:'no-store'});let d=await r.json();perf=d.performance;renderPerf();let stale=!d.updated||Date.now()-d.updated>180000||d.phase!=='ready';document.getElementById('info').textContent=(stale?'VERİ ESKİ / BEKLE • ':'')+'Evren '+d.universe+' | Detay '+d.covered+'/'+(d.selected||0)+' | WS '+d.ws+' | Düşen '+(d.market.down||0)+' | Yükselen '+(d.market.up||0)+' | '+(d.error||'')+' | '+(d.updated?new Date(d.updated).toLocaleString():'');let body=document.getElementById('rows');body.replaceChildren();if(!stale)for(let a of d.rows){let tr=body.insertRow();for(let x of [a.symbol,a.side,a.score,f(a.price),f(a.entry),f(a.sl),f(a.tp1),f(a.tp2),a.risk_pct.toFixed(2)]){let td=tr.insertCell();td.textContent=x;if(x===a.side)td.className=x}}document.getElementById('paper').textContent='Sanal kayıtlar ($250 nominal, tahmini ücret/kayma): '+JSON.stringify(d.paper)+' | Fonlama dahil değil.'}catch(e){document.getElementById('info').textContent='Bağlantı hatası';document.getElementById('rows').replaceChildren()}}refresh();setInterval(refresh,10000)</script></html>"""
 from urllib.parse import urlsplit
 def route(path):
     return urlsplit(path).path.rstrip("/") or "/"
@@ -172,7 +191,61 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/health":data=b'{"ok":true}';typ="application/json"
         elif path=="/api/v4":
             with LOCK:out=dict(STATE)
-            out["paper"]=stats();data=json.dumps(out,allow_nan=False).encode();typ="application/json"
+            out["paper"]=stats();out["performance"]=performance();data=json.dumps(out,allow_nan=False).encode();typ="application/json"
+        elif path=="/api/performance":data=json.dumps(performance(),allow_nan=False).encode();typ="application/json"
+        elif path=="/":data=PAGE.encode();typ="text/html; charset=utf-8"
+        elif path=="/favicon.ico":
+            self.send_response(204);self.end_headers();return
+        else:self.send_error(404);return
+        self.send_response(200);self.send_header("Content-Type",typ);self.send_header("Content-Length",str(len(data)));self.send_header("Cache-Control","no-store");self.end_headers()
+        if body:self.wfile.write(data)
+def selftest():
+    assert route("/?utm_source=chatgpt.com")=="/"
+    assert route("/api/v4/?x=1")=="/api/v4"
+    assert route("/health?x=1")=="/health"
+    cutoff=240*H
+    a=[(i*H,200-i*.3,201-i*.3,199-i*.3,200-i*.3,1000) for i in range(240)]
+    r=evaluate("TEST",a,128,cutoff)
+    assert r and r["side"]=="SHORT" and r["sl"]>r["entry"]>r["tp1"]>r["tp2"]
+    assert evaluate("TEST",a[:-2]+a[-1:],128,cutoff) is None
+    assert evaluate("TEST",a,128,cutoff+H) is None
+    import tempfile
+    global DB
+    old_db=DB
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            DB=str(Path(td)/"test.sqlite")
+            init()
+            assert performance()["periods"]["all"]["win_rate"] is None
+            with db() as cn:
+                for i,(st,p,hit) in enumerate((("TP2",10,1),("STOP",-5,0),("OPEN",2,1),("WAIT",0,0),("GAP",1,1),("EXPIRED",0,0))):
+                    cn.execute("INSERT INTO paper VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",("TEST"+str(i),now(),1,100,95,107.5,112.5,95,st,now(),hit,p))
+            m=performance()["periods"]["all"]
+            assert m["closed"]==2 and m["win_rate"]==50 and m["net"]==5 and m["profit_factor"]==2 and m["tp1"]==1 and m["open"]==1 and m["gap"]==1
+    finally:
+        DB=old_db
+    print("V4 SELFTEST PASS: performance accounting")
+if __name__=="__main__":
+    if "--self-test" in sys.argv:selftest()
+    else:
+        init();threading.Thread(target=collector,daemon=True).start()
+        ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),Handler).serve_forever()
+;function renderPerf(){if(!perf)return;let m=perf.periods[document.getElementById('period').value],p=document.getElementById('metrics');p.replaceChildren();for(let [k,v] of [['Net gerçekleşen kâr',cash(m.net)],['Başarı oranı',m.win_rate===null?'Henüz yok':'%'+m.win_rate],['Kapanan',m.closed],['Kazanç / zarar',m.wins+' / '+m.losses],['Bekleyen / açık',m.waiting+' / '+m.open],['TP1 / TP2',m.tp1+' / '+m.tp2],['Stop / TP1 sonrası stop',m.stop+' / '+m.stop_after_tp1],['Süre doldu / veri eksik',m.expired+' / '+m.gap],['Kâr faktörü',m.profit_factor??'—'],['İşlem başına',m.avg===null?'—':cash(m.avg)]])block(p,k,v);let g=document.getElementById('groups');g.replaceChildren();for(let [k,v] of Object.entries({...perf.sides,...perf.bands})){let x=document.createElement('p');x.textContent=k+' | '+v.closed+' kapanan | '+(v.win_rate===null?'—':'%'+v.win_rate)+' | '+cash(v.net);g.append(x)}let l=document.getElementById('ledger');l.replaceChildren();for(let r of perf.recent){let x=document.createElement('div');x.className='trade';let label={WAIT:'Giriş bekliyor',OPEN:'Açık',STOP:'Stop',TP2:'TP2',TIME:'Zaman çıkışı',EXPIRED:'Giriş süresi doldu',GAP:'Eksik veri'}[r.status]||r.status;x.textContent=r.symbol+' · '+(r.direction===1?'LONG':'SHORT')+' · '+r.score+' puan · '+label+' | Giriş '+f(r.entry)+' | SL '+f(r.sl)+' | TP1 '+f(r.tp1)+' | TP2 '+f(r.tp2)+' | '+cash(r.pnl)+' | '+new Date(r.eligible_at).toLocaleString();l.append(x)}}document.getElementById('period').onchange=renderPerf;async function refresh(){try{let r=await fetch('/api/v4',{cache:'no-store'});let d=await r.json();let stale=!d.updated||Date.now()-d.updated>180000||d.phase!=='ready';document.getElementById('info').textContent=(stale?'VERİ ESKİ / BEKLE • ':'')+'Evren '+d.universe+' | Detay '+d.covered+'/'+(d.selected||0)+' | WS '+d.ws+' | Düşen '+(d.market.down||0)+' | Yükselen '+(d.market.up||0)+' | '+(d.error||'')+' | '+(d.updated?new Date(d.updated).toLocaleString():'');let body=document.getElementById('rows');body.replaceChildren();if(!stale)for(let a of d.rows){let tr=body.insertRow();for(let x of [a.symbol,a.side,a.score,f(a.price),f(a.entry),f(a.sl),f(a.tp1),f(a.tp2),a.risk_pct.toFixed(2)]){let td=tr.insertCell();td.textContent=x;if(x===a.side)td.className=x}}document.getElementById('paper').textContent='Sanal kayıtlar ($250 nominal, tahmini ücret/kayma): '+JSON.stringify(d.paper)+' | Fonlama dahil değil.'}catch(e){document.getElementById('info').textContent='Bağlantı hatası';document.getElementById('rows').replaceChildren()}}refresh();setInterval(refresh,10000)</script></html>"""
+from urllib.parse import urlsplit
+def route(path):
+    return urlsplit(path).path.rstrip("/") or "/"
+class Handler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.respond(False)
+    def do_GET(self):
+        self.respond(True)
+    def respond(self,body):
+        path=route(self.path)
+        if path=="/health":data=b'{"ok":true}';typ="application/json"
+        elif path=="/api/v4":
+            with LOCK:out=dict(STATE)
+            out["paper"]=stats();out["performance"]=performance();data=json.dumps(out,allow_nan=False).encode();typ="application/json"
+        elif path=="/api/performance":data=json.dumps(performance(),allow_nan=False).encode();typ="application/json"
         elif path=="/":data=PAGE.encode();typ="text/html; charset=utf-8"
         elif path=="/favicon.ico":
             self.send_response(204);self.end_headers();return
