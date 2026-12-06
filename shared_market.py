@@ -1,5 +1,5 @@
 """One public-market data client for Guardian and Pump. No credentials/orders."""
-import datetime, json, os, time, threading, urllib.request, urllib.error
+import datetime, json, os, time, threading, urllib.request, urllib.error, sqlite3
 from urllib.parse import urlsplit, parse_qs, urlencode
 from collections import OrderedDict
 from pathlib import Path
@@ -17,7 +17,10 @@ TICKS={}
 STATS=dict(requests=0,hits=0,used_weight=None,ws=False,kline_ws=False,kline_events=0,subscriptions=0)
 LAST=0.0
 BASE=None
-COOLDOWN_FILE=Path("data/market_cooldown.json")
+DATA_DIR=Path(os.getenv("CETO_MARKET_DIR","data"))
+COOLDOWN_FILE=DATA_DIR/"market_cooldown.json"
+DISK=None
+DISK_LOCK=threading.RLock()
 MAX_KEYS=1800
 STEP={"5m":300000,"15m":900000,"1h":3600000}
 
@@ -28,7 +31,8 @@ def hold(until):
     BASE.COOLDOWN=max(BASE.COOLDOWN,until)
     try:
         COOLDOWN_FILE.parent.mkdir(parents=True,exist_ok=True)
-        COOLDOWN_FILE.write_text(json.dumps({"until":BASE.COOLDOWN}))
+        tmp=COOLDOWN_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"until":BASE.COOLDOWN}));tmp.replace(COOLDOWN_FILE)
     except OSError:pass
 
 def check():
@@ -73,6 +77,38 @@ def put(cache,key,value,limit):
     cache[key]=value;cache.move_to_end(key)
     while len(cache)>limit:cache.popitem(last=False)
 
+def disk_init():
+    global DISK
+    DATA_DIR.mkdir(parents=True,exist_ok=True)
+    DISK=DATA_DIR/"market.sqlite"
+    with sqlite3.connect(DISK,timeout=15) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE IF NOT EXISTS candles(s TEXT,i TEXT,t INTEGER,row TEXT,PRIMARY KEY(s,i,t))")
+        db.execute("CREATE TABLE IF NOT EXISTS metadata(path TEXT PRIMARY KEY,saved REAL,value TEXT)")
+        db.execute("DELETE FROM candles WHERE t<?",(int(time.time()*1000)-30*86400000,))
+
+def disk_read(key):
+    if DISK is None:return {}
+    with DISK_LOCK,sqlite3.connect(DISK,timeout=15) as db:
+        rows=db.execute("SELECT t,row FROM candles WHERE s=? AND i=? ORDER BY t DESC LIMIT 1500",key).fetchall()
+    return {t:json.loads(row) for t,row in rows}
+
+def disk_write(key,rows):
+    if DISK is None or not rows:return
+    with DISK_LOCK,sqlite3.connect(DISK,timeout=15) as db:
+        db.executemany("INSERT OR REPLACE INTO candles VALUES(?,?,?,?)",[(key[0],key[1],int(b[0]),json.dumps(b,separators=(",",":"))) for b in rows])
+        db.execute("DELETE FROM candles WHERE s=? AND i=? AND t NOT IN (SELECT t FROM candles WHERE s=? AND i=? ORDER BY t DESC LIMIT 1500)",key+key)
+
+def disk_metadata(path,data=None):
+    if DISK is None:return None
+    with DISK_LOCK,sqlite3.connect(DISK,timeout=15) as db:
+        if data is not None:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES(?,?,?)",(path,time.time(),json.dumps(data,separators=(",",":"))))
+        else:
+            row=db.execute("SELECT saved,value FROM metadata WHERE path=?",(path,)).fetchone()
+            if row and 0<=time.time()-row[0]<3600:return json.loads(row[1])
+    return None
+
 def cached_bars(path,q):
     symbol=q["symbol"][0]; interval=q["interval"][0]
     step=STEP[interval]; end=int(q["endTime"][0]); limit=int(q.get("limit",["500"])[0])
@@ -83,6 +119,11 @@ def cached_bars(path,q):
     with BAR_LOCK:
         if len(WANTED)<900:WANTED.add(key)
         old=dict(BARS.get(key,{}))
+    if not old:
+        old=disk_read(key)
+        if old:
+            with BAR_LOCK:
+                old.update(BARS.get(key,{}));put(BARS,key,old,MAX_KEYS)
     expected=list(range(start,cutoff,step))
     missing=[t for t in expected if t not in old]
     if not missing:
@@ -98,6 +139,7 @@ def cached_bars(path,q):
             if int(b[6])<cutoff:merged[int(b[0])]=b
         # Retain actual closed candles only; never fill gaps synthetically.
         put(BARS,key,{t:merged[t] for t in sorted(merged)[-max(260,min(1500,limit)): ]},MAX_KEYS)
+    disk_write(key,[b for b in raw if int(b[6])<cutoff])
     return [merged[t] for t in expected if t in merged]
 
 def get(path):
@@ -115,7 +157,12 @@ def get(path):
                     # Only overlay recent events on the complete REST snapshot.
                     return [dict(x,**TICKS[x["symbol"]][1]) if x["symbol"] in TICKS and time.time()-TICKS[x["symbol"]][0]<10 else x for x in old[1]]
             return old[1]
+        if u.path=="/fapi/v1/exchangeInfo":
+            data=disk_metadata(path)
+            if data is not None:
+                STATS["hits"]+=1;put(CACHE,path,(time.monotonic()-3590,data),256);return data
         data=network(path)
+        if u.path=="/fapi/v1/exchangeInfo":disk_metadata(path,data)
         put(CACHE,path,(time.monotonic(),data),256)
         return data
 
@@ -158,6 +205,7 @@ def ingest_kline(obj):
         old=dict(BARS.get(key,{}));old[t]=row
         put(BARS,key,{x:old[x] for x in sorted(old)[-260:]},MAX_KEYS)
         STATS["kline_events"]+=1
+    disk_write(key,[row])
     return True
 
 def kline_worker():
@@ -201,11 +249,12 @@ def kline_worker():
         time.sleep(delay);delay=min(120,delay*2)
 
 def status():
-    return dict(STATS,cooldown_seconds=remaining(),budget_wait_seconds=max(0,int(BUDGET_UNTIL-time.monotonic())),cached_series=len(BARS),cached_requests=len(CACHE))
+    return dict(STATS,cooldown_seconds=remaining(),budget_wait_seconds=max(0,int(BUDGET_UNTIL-time.monotonic())),cached_series=len(BARS),cached_requests=len(CACHE),persistent_cache=DISK is not None)
 
 def install(base):
     global BASE
     BASE=base
+    disk_init()
     try:until=float(json.loads(COOLDOWN_FILE.read_text())["until"])
     except (OSError,ValueError,KeyError,TypeError):until=0
     base.COOLDOWN=max(base.COOLDOWN,INITIAL_HOLD,until)
