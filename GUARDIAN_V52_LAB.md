@@ -1,0 +1,2 @@
+# Guardian V5.2 LAB
+Not deployed. Baseline V5.1 remains unchanged. Same entry/exit, stop width, nominal cap and risk. BTC-aligned candidates use the original threshold 82. Neutral BTC: signed 24h relative return >=2 percentage points, 1h relative volume >=1.1, score >=86. Against BTC: >=3 points, >=1.3 volume, score >=90. All require aligned coin 1h/4h trend and original 15m confirmation. These thresholds are experimental, not calibrated probabilities. The live lab scanner still selects up to 40 liquid contracts; it is not a full-universe scan. No real orders.
