@@ -216,8 +216,44 @@ def selftest():
             assert regime(dict(d=1,c=99,e=100,e50=99,slope=.2,A=1))==0
     finally:v4.DB=old
     print("V5.1 SELFTEST PASS")
+# Both engines share one market client and one rate limit, but keep separate ledgers.
+import shared_market as market
+import pump_radar_service as pump
+class CombinedHandler(v4.Handler):
+    def _pump_route(self, method):
+        path=v4.route(self.path)
+        if path not in ("/pump","/pump/api/radar","/pump/api/scan"):return False
+        old=self.path
+        try:
+            self.path={"/pump":"/","/pump/api/radar":"/api/radar","/pump/api/scan":"/api/scan"}[path]
+            if path=="/pump" and method in ("GET","HEAD"):
+                page=pump.PAGE.replace("'/api/radar'","'/pump/api/radar'").replace("'/api/scan'","'/pump/api/scan'").encode()
+                pump.Handler.send(self,page,"text/html; charset=utf-8",head=method=="HEAD")
+            elif path=="/pump/api/radar" and method in ("GET","HEAD"):
+                with pump.LOCK:data=dict(pump.STATE)
+                data["performance"]=pump.perf()
+                data["market_data"]=market.status()
+                pump.Handler.send(self,json.dumps(data,allow_nan=False).encode(),"application/json",head=method=="HEAD")
+            elif path=="/pump/api/scan" and method=="POST":
+                pump.Handler.do_POST(self)
+            else:self.send_error(405)
+        finally:self.path=old
+        return True
+    def send(self,*args,**kwargs):return pump.Handler.send(self,*args,**kwargs)
+    def do_GET(self):
+        if v4.route(self.path)=="/api/market-health":
+            return self.send(json.dumps(market.status()).encode(),"application/json")
+        if not self._pump_route("GET"):super().do_GET()
+    def do_HEAD(self):
+        if not self._pump_route("HEAD"):super().do_HEAD()
+    def do_POST(self):
+        if not self._pump_route("POST"):super().do_POST()
 if __name__=="__main__":
-    if "--self-test" in sys.argv:selftest()
+    if "--self-test" in sys.argv:
+        selftest();pump.selftest();market.selftest()
+        assert v4.route("/pump/api/scan?x=1")=="/pump/api/scan"
     else:
-        init();threading.Thread(target=collector,daemon=True).start()
-        v4.ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),v4.Handler).serve_forever()
+        init();pump.init();market.install(v4)
+        threading.Thread(target=collector,daemon=True).start()
+        threading.Thread(target=pump.worker,daemon=True).start()
+        v4.ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),CombinedHandler).serve_forever()
