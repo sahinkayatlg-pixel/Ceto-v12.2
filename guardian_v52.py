@@ -65,7 +65,7 @@ def candidate(s,f,q,btc,live,cutoff,adaptive=False):
     if abs(entry-live)/live>.01 or abs(entry-live)>A:return None
     sl=entry-d*risk*STOP_MULT;tp1=entry+d*1.5*risk;tp2=entry+d*2.5*risk
     if min(entry,sl,tp1,tp2)<=0:return None
-    return dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine=engine,cutoff=cutoff,price=live,market_regime=m)
+    return dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine=engine,cutoff=cutoff,price=live,market_regime=m,entry_atr=A)
 def init():
     v4.init()
     with v4.db() as c:
@@ -138,16 +138,24 @@ def fixed():
             a=c.execute("SELECT engine,nom FROM metadata WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
             if a:r.update(engine=a[0],nominal=a[1],effective_sl=r["entry"] if r["hit"] else r["sl"])
     return out
+def scan_universe(universe,tick):
+    volumes={x["symbol"]:float(x["quoteVolume"]) for x in tick if x["symbol"] in universe}
+    return sorted(universe,key=lambda s:(-volumes.get(s,0),s))
+
+def groups(symbols):
+    return [symbols[i::8] for i in range(8)]
+
 def collector():
-    universe=set();last_hour=None
+    universe=set();last_hour=None;universe_hour=None
     while True:
         with v4.SCAN_LOCK:
             manual=v4.SCAN_REQUESTED;v4.SCAN_REQUESTED=False;v4.SCAN_EVENT.clear()
         try:
             now=v4.now();cutoff=now//H*H;qc=now//Q*Q
-            if not universe:
+            if not universe or universe_hour!=cutoff:
                 ex=v4.get("/fapi/v1/exchangeInfo")
                 universe={x["symbol"] for x in ex["symbols"] if x["status"]=="TRADING" and x["quoteAsset"]=="USDT" and x["contractType"]=="PERPETUAL" and x.get("underlyingType")=="COIN"}
+                universe_hour=cutoff
             tick=[x for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe]
             prices={x["symbol"]:float(x["lastPrice"]) for x in tick}
             with v4.LOCK:
@@ -168,17 +176,33 @@ def collector():
                     return features(a,cutoff)
                 btc=load("BTCUSDT");d=regime(btc)
                 REGIME.update(kind="up" if d>0 else "down" if d<0 else "neutral",label="Yükseliş · LONG öncelikli" if d>0 else "Düşüş · SHORT öncelikli" if d<0 else "Yatay · İki yönlü seçici tarama",cutoff=cutoff)
-                liquid=sorted([x for x in tick if float(x["quoteVolume"])>=5e6],key=lambda x:float(x["quoteVolume"]),reverse=True)[:40]
-                candidates=[];covered=0
+                symbols=scan_universe(universe,tick)
+                candidates=[];covered=0;attempted=0;missing=0;detail=0
+                v4.STATE.update(universe=len(universe),covered=0,selected=len(symbols),attempted=0,missing=0,detail=0,market=dict(REGIME))
                 if not btc:raise RuntimeError("BTC geçmişi eksik; sinyal üretilmedi")
-                for x in liquid:
-                    s=x["symbol"];f=load(s)
-                    if not f:continue
-                    covered+=1
-                    if not f["d"]:continue
-                    q=fetchbars(s,"15m",40,cutoff);time.sleep(.15)
-                    r=candidate(s,f,q,btc,prices[s],cutoff,adaptive=True)
-                    if r:candidates.append(r)
+                for g,group in enumerate(groups(symbols),1):
+                    for s in group:
+                        if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; yeni kapanışta yeniden taranacak")
+                        f=load(s)
+                        if not f or s not in prices:
+                            missing+=1
+                        elif not f["d"]:
+                            covered+=1
+                        else:
+                            q=fetchbars(s,"15m",40,cutoff);time.sleep(.15)
+                            if len(q)<40 or q[-1][0]!=cutoff-Q or any(y[0]-x[0]!=Q for x,y in zip(q,q[1:])):
+                                missing+=1
+                            else:
+                                covered+=1;detail+=1
+                                r=candidate(s,f,q,btc,prices[s],cutoff,adaptive=True)
+                                if r:candidates.append(r)
+                        attempted+=1
+                        v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail)
+                        with v4.SCAN_LOCK:v4.SCAN_STATUS.update(message=f"Grup {g}/8 · {attempted}/{len(symbols)} incelendi · {missing} eksik veri")
+                fresh_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
+                with v4.LOCK:
+                    v4.PRICES.clear();v4.PRICES.update(fresh_prices)
+                candidates=[r for r in candidates if fresh_prices.get(r["symbol"],0)>0 and abs(r["entry"]-fresh_prices[r["symbol"]])/fresh_prices[r["symbol"]]<=.01 and abs(r["entry"]-fresh_prices[r["symbol"]])<=r["entry_atr"]]
                 if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; tekrar taranacak")
                 # No retroactive fills: earliest first complete quarter after scan.
                 eligible=(v4.now()//Q+1)*Q
@@ -187,8 +211,8 @@ def collector():
                     if new>=10:break
                     if add(r,eligible):new+=1
                 last_hour=cutoff
-                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal · {REGIME['label']}",last_scan=v4.now(),new=new)
-                v4.STATE.update(covered=covered,selected=len(liquid))
+                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
+                v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail)
             with v4.db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
             v4.STATE.update(phase="ready",universe=len(universe),updated=v4.now(),error="",market=dict(REGIME),ws=0)
         except Exception as e:
@@ -201,6 +225,7 @@ ORIGINAL_FIXED=v4.fixed_signals
 v4.performance=performance
 v4.fixed_signals=fixed
 v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.2 LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • %25 geniş stop · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
+v4.PAGE=v4.PAGE.replace(" · Detay '+d.covered+'/'+(d.selected||0)", " · İncelenen '+(d.attempted||0)+'/'+(d.selected||0)+' · Geçerli '+d.covered+' · Eksik '+(d.missing||0)+' · 15dk '+(d.detail||0)")
 v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.2 LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));let l=el('ledger');")
 def selftest():
     import tempfile
@@ -224,7 +249,12 @@ def selftest():
             assert regime(dict(d=1,c=101,e=100,e50=99,slope=.2,A=1))==1
             assert regime(dict(d=1,c=99,e=100,e50=99,slope=.2,A=1))==0
     finally:v4.DB=old
-    print("V5.2 LAB SELFTEST PASS")
+    sample={f"S{i}" for i in range(519)}
+    ordered=scan_universe(sample,[{"symbol":"S1","quoteVolume":"0.01"}])
+    assert len(ordered)==519 and set(ordered)==sample
+    parts=groups(ordered)
+    assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
+    print("V5.2 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
