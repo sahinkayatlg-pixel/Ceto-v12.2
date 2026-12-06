@@ -5,13 +5,16 @@ from collections import OrderedDict
 from pathlib import Path
 
 # Preserve the known 418 window across this rollout; do not probe an active ban.
-INITIAL_HOLD=datetime.datetime(2026,12,6,5,49,tzinfo=datetime.timezone.utc).timestamp()
+INITIAL_HOLD=datetime.datetime(2026,12,6,10,7,tzinfo=datetime.timezone.utc).timestamp() # latest observed 418 at 09:02 UTC; conservative minimum
 LOCK=threading.RLock()
 TICK_LOCK=threading.Lock()
+BAR_LOCK=threading.RLock()
+WANTED=set()
+BUDGET_UNTIL=0.0
 CACHE=OrderedDict()
 BARS=OrderedDict()
 TICKS={}
-STATS=dict(requests=0,hits=0,used_weight=None,ws=False)
+STATS=dict(requests=0,hits=0,used_weight=None,ws=False,kline_ws=False,kline_events=0,subscriptions=0)
 LAST=0.0
 BASE=None
 COOLDOWN_FILE=Path("data/market_cooldown.json")
@@ -41,10 +44,10 @@ def retry_deadline(headers,body,code,now):
     return max(now+wait,int(m.group(1))/1000 if m else 0)+5
 
 def network(path):
-    global LAST
+    global LAST,BUDGET_UNTIL
     check()
     # Serial request gate; at most ~100 calls/min, even across both engines.
-    time.sleep(max(0,.65-(time.monotonic()-LAST)))
+    time.sleep(max(0,1.0-(time.monotonic()-LAST),BUDGET_UNTIL-time.monotonic()))
     check()
     LAST=time.monotonic()
     STATS["requests"]+=1
@@ -55,7 +58,7 @@ def network(path):
             if raw is not None:
                 try:
                     weight=int(raw);STATS["used_weight"]=weight
-                    if weight>=1200:hold(time.time()+65)
+                    if weight>=1000:BUDGET_UNTIL=time.monotonic()+65
                 except ValueError:pass
             return data
     except urllib.error.HTTPError as e:
@@ -76,7 +79,10 @@ def cached_bars(path,q):
     cutoff=end+1; start=int(q.get("startTime",[str(cutoff-limit*step)])[0])
     start=max(start,cutoff-limit*step)
     if start%step or cutoff%step or start>=cutoff or limit>1500:return network(path)
-    key=(symbol,interval); old=BARS.get(key,{})
+    key=(symbol,interval)
+    with BAR_LOCK:
+        if len(WANTED)<900:WANTED.add(key)
+        old=dict(BARS.get(key,{}))
     expected=list(range(start,cutoff,step))
     missing=[t for t in expected if t not in old]
     if not missing:
@@ -86,11 +92,12 @@ def cached_bars(path,q):
         args=dict(symbol=symbol,interval=interval,startTime=missing[0],endTime=missing[-1]+step-1,limit=len(missing))
         raw=network("/fapi/v1/klines?"+urlencode(args))
     else:raw=network(path)
-    merged=dict(old)
-    for b in raw:
-        if int(b[6])<cutoff:merged[int(b[0])]=b
-    # Keep only the latest bounded window; do not fabricate missing candles.
-    put(BARS,key,{t:merged[t] for t in sorted(merged)[-max(260,min(1500,limit)): ]},MAX_KEYS)
+    with BAR_LOCK:
+        merged=dict(BARS.get(key,{}));merged.update(old)
+        for b in raw:
+            if int(b[6])<cutoff:merged[int(b[0])]=b
+        # Retain actual closed candles only; never fill gaps synthetically.
+        put(BARS,key,{t:merged[t] for t in sorted(merged)[-max(260,min(1500,limit)): ]},MAX_KEYS)
     return [merged[t] for t in expected if t in merged]
 
 def get(path):
@@ -140,8 +147,61 @@ def ticker_worker():
             with TICK_LOCK:STATS["ws"]=False;TICKS.clear()
         time.sleep(delay);delay=min(120,delay*2)
 
+def ingest_kline(obj):
+    k=obj.get("data",obj).get("k",{})
+    if not k.get("x") or k.get("i") not in STEP:return False
+    key=(k["s"],k["i"]);t=int(k["t"]);end=int(k["T"])
+    if t%STEP[key[1]] or end!=t+STEP[key[1]]-1 or end>=int(time.time()*1000):return False
+    row=[t,k["o"],k["h"],k["l"],k["c"],k["v"],end,k["q"],k["n"],k["V"],k["Q"],"0"]
+    with BAR_LOCK:
+        if key not in WANTED:return False
+        old=dict(BARS.get(key,{}));old[t]=row
+        put(BARS,key,{x:old[x] for x in sorted(old)[-260:]},MAX_KEYS)
+        STATS["kline_events"]+=1
+    return True
+
+def kline_worker():
+    import websocket
+    delay=5
+    while True:
+        if remaining():
+            time.sleep(min(60,max(1,remaining())));continue
+        with BAR_LOCK:ready=bool(WANTED)
+        if not ready:time.sleep(5);continue
+        ws=None
+        try:
+            ws=websocket.create_connection("wss://fstream.binance.com/market/stream",timeout=5)
+            subscribed=set();rid=0;last_sub=0;last_rx=time.monotonic()
+            STATS["kline_ws"]=True
+            while not remaining():
+                if time.monotonic()-last_sub>=5:
+                    with BAR_LOCK:new=sorted(WANTED-subscribed)[:100]
+                    if new:
+                        rid+=1
+                        ws.send(json.dumps({"method":"SUBSCRIBE","params":[s.lower()+"@kline_"+i for s,i in new],"id":rid}))
+                        subscribed.update(new);STATS["subscriptions"]=len(subscribed)
+                    last_sub=time.monotonic()
+                try:
+                    raw=ws.recv()
+                    if not raw:raise RuntimeError("Kline WS closed")
+                    last_rx=time.monotonic()
+                    obj=json.loads(raw)
+                    if isinstance(obj,dict):
+                        if "code" in obj and "msg" in obj:raise RuntimeError(str(obj))
+                        ingest_kline(obj)
+                    delay=5
+                except websocket.WebSocketTimeoutException:
+                    if time.monotonic()-last_rx>90:raise RuntimeError("Kline WS silent")
+        except Exception as e:print("Market kline WS:",e,flush=True)
+        finally:
+            STATS["kline_ws"]=False;STATS["subscriptions"]=0
+            if ws:
+                try:ws.close()
+                except Exception:pass
+        time.sleep(delay);delay=min(120,delay*2)
+
 def status():
-    with LOCK:return dict(STATS,cooldown_seconds=remaining(),cached_series=len(BARS),cached_requests=len(CACHE))
+    return dict(STATS,cooldown_seconds=remaining(),budget_wait_seconds=max(0,int(BUDGET_UNTIL-time.monotonic())),cached_series=len(BARS),cached_requests=len(CACHE))
 
 def install(base):
     global BASE
@@ -151,6 +211,7 @@ def install(base):
     base.COOLDOWN=max(base.COOLDOWN,INITIAL_HOLD,until)
     base.get=get
     threading.Thread(target=ticker_worker,daemon=True).start()
+    threading.Thread(target=kline_worker,daemon=True).start()
 
 def selftest():
     global BASE,network
@@ -169,11 +230,14 @@ def selftest():
         assert len(get(q+"899999"))==3
         assert len(get(q+"899999"))==3 and len(calls)==1
         assert len(get(q+"1199999"))==3 and "limit=1" in calls[-1]
+        assert ingest_kline({"k":{"s":"TEST","i":"5m","x":True,"t":1200000,"T":1499999,"o":"1","h":"2","l":"0.5","c":"1","v":"1","q":"1","n":1,"V":"1","Q":"1"}})
+        assert len(get(q+"1499999"))==3 and len(calls)==2
+        assert not ingest_kline({"k":{"x":False,"i":"5m"}})
         assert retry_deadline({"Retry-After":"180"},"",418,100)==285
         assert retry_deadline({},"IP banned until 2000000000000",418,100)>=2000000000
         BASE.COOLDOWN=time.time()+60
         try:get(q+"1199999");raise AssertionError("cooldown bypassed")
         except RuntimeError:pass
     finally:
-        BASE,network=old_base,old_network;CACHE.clear();BARS.clear()
+        BASE,network=old_base,old_network;CACHE.clear();BARS.clear();WANTED.clear()
     print("SHARED MARKET SELFTEST PASS")
