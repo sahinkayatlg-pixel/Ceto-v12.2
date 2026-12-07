@@ -11,7 +11,7 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V5.3-ENTRY-LAB'
+REVISION='V5.3.1-REVERSAL-LAB'
 RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Belirsiz / yatay","cutoff":0}
@@ -29,7 +29,15 @@ def features(a,cutoff):
     d=-1 if e<e50 and f20<f50 else 1 if e>e50 and f20>f50 else 0
     A=atr(a)
     if A<=0:return None
-    return dict(a=a,c=c,e=e,e50=e50,f20=f20,d=d,A=A,vol=a[-1][5]/max(1e-12,mean([b[5] for b in a[-21:-1]])),slope=f20-ema(f[:-3],20),lo=min(b[3] for b in a[-24:]),hi=max(b[2] for b in a[-24:]))
+    fast=fast_direction(h,e,e50,A)
+    return dict(a=a,c=c,e=e,e50=e50,f20=f20,d=d,fast=fast,A=A,vol=a[-1][5]/max(1e-12,mean([b[5] for b in a[-21:-1]])),slope=f20-ema(f[:-3],20),lo=min(b[3] for b in a[-24:]),hi=max(b[2] for b in a[-24:]))
+def fast_direction(h,e,e50,A):
+    if len(h)<25 or A<=0:return 0
+    c=h[-1]
+    for d in (1,-1):
+        if d*(e-e50)>0 and d*(c-e)>.25*A and d*(c-h[-5])>A and d*(c-h[-13])>1.5*A:
+            return d
+    return 0
 def regime(f):
     if not f:return 0
     d=f["d"]
@@ -54,21 +62,35 @@ def market_context(btc,fs,total):
     down=sum(f["d"]==-1 for f in valid)/len(valid)
     b=regime(btc)
     breadth=1 if up>=.55 and up-down>=.20 else -1 if down>=.55 and down-up>=.20 else 0
-    return dict(direction=b if b and breadth==b else 0,btc=b,breadth=breadth,up=up,down=down)
+    fu=sum(f.get("fast",0)==1 for f in valid)/len(valid)
+    fd=sum(f.get("fast",0)==-1 for f in valid)/len(valid)
+    fb=1 if fu>=.45 and fu-fd>=.20 else -1 if fd>=.45 and fd-fu>=.20 else 0
+    bf=btc.get("fast",0)
+    # Fast recovery confirmed by broad participation; not a claim of long-term reversal.
+    transition=bf if bf and bf==fb and (b!=bf or breadth!=bf) else 0
+    direction=transition or (b if b and breadth==b and bf!=-b else 0)
+    return dict(direction=direction,btc=b,breadth=breadth,up=up,down=down,transition=transition,fast_btc=bf,fast_up=fu,fast_down=fd)
+def coin_direction(f,ctx):
+    fast=f.get("fast",0);slow=f["d"]
+    if ctx.get("transition") and fast==ctx["transition"]:return fast
+    if fast and fast==-slow:return 0
+    return slow
 def relative_strength(f,btc,d):
     a=f["a"];b=btc["a"]
     if len(a)<25 or len(b)<25:return None
     def ret(rows,n):return 100*(rows[-1][4]/rows[-1-n][4]-1)
     return [(d*ret(a,n),d*(ret(a,n)-ret(b,n))) for n in (4,12,24)]
 def direction_gate(f,btc,ctx):
-    d=f["d"]
-    if not d or d*(f["c"]-f["e50"])<=0 or d*f["slope"]<=0:return None
+    d=coin_direction(f,ctx)
+    if not d or d*(f["c"]-f["e50"])<=0:return None
+    if d*f["slope"]<=0 and not (ctx.get("transition")==d and f.get("fast")==d):return None
     relative=relative_strength(f,btc,d)
     if relative is None:return None
     if ctx["direction"]==d:
         if relative[0][0]<=0 or relative[1][0]<=0:return None
-        return "Trend",18
-    counter=ctx["btc"]==-d or ctx["breadth"]==-d
+        return ("Tepki" if ctx.get("transition")==d else "Trend"),18
+    if ctx.get("fast_btc")==-d and not ctx.get("transition"):return None
+    counter=ctx["btc"]==-d or ctx["breadth"]==-d or ctx.get("transition")==-d
     limits=(.6,1.5,3.) if counter else (.4,1.,2.)
     if any(own<=0 or rel<limit for (own,rel),limit in zip(relative,limits)):return None
     if f["vol"]<(1.3 if counter else 1.1) or d*(f["c"]-f["e"])<=0:return None
@@ -104,7 +126,7 @@ def candidate(s,f,q,btc,live,cutoff,ctx,quarter):
     if not f or not btc or not ctx or len(q)<40 or live<=0:return None
     q=q[-40:]
     if q[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(q,q[1:])):return None
-    d=f["d"];A=f["A"];a=f["a"]
+    d=coin_direction(f,ctx);A=f["A"];a=f["a"]
     gate=direction_gate(f,btc,ctx)
     if gate is None:return None
     mode,market_score=gate
@@ -121,7 +143,7 @@ def candidate(s,f,q,btc,live,cutoff,ctx,quarter):
     room=d*((f["hi"] if d>0 else f["lo"])-entry)
     if room<abs(tp1-entry):return None
     strength=relative_strength(f,btc,d)
-    coin_score=15+5*clamp(d*f["slope"]/A)+5*clamp(strength[0][0]/2)
+    coin_score=15+5*clamp(max(d*f["slope"]/A, .6 if mode=="Tepki" else 0))+5*clamp(strength[0][0]/2)
     volume_score=10+5*clamp((vol-1.05)/.95)
     risk_score=6+4*clamp((2*base/abs(entry-sl)-MIN_GROSS_RR)/.35)
     score=round(entry_score+market_score+coin_score+volume_score+risk_score)
@@ -157,7 +179,7 @@ def advance(s,rows):
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
             nom=saved[0] if saved else min(CAP,RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0]=="V5.3-ENTRY-LAB" else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -211,6 +233,9 @@ def fixed():
         for r in out["active"]+out["recent"]:
             a=c.execute("SELECT engine,nom FROM metadata WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
             if a:r.update(engine=a[0],nominal=a[1],effective_sl=r["entry"] if r["hit"] else r["sl"])
+            rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
+            r["revision"]=rev[0] if rev else "V5.2 eski"
+            r["legacy"]=r["revision"]!=REVISION
     return out
 def scan_universe(universe,tick):
     volumes={x["symbol"]:float(x["quoteVolume"]) for x in tick if x["symbol"] in universe}
@@ -263,7 +288,8 @@ def collector():
                 ctx=market_context(btc,[f for s,f in fs.items() if s!="BTCUSDT"],max(1,len(symbols)-1))
                 if ctx is None:raise RuntimeError("Piyasa genişliği için veri yetersiz; sinyal yok")
                 md=ctx["direction"]
-                REGIME.update(kind="up" if md>0 else "down" if md<0 else "neutral",label=("Yükseliş" if md>0 else "Düşüş" if md<0 else "Yatay / karışık")+f" · Altcoin LONG %{ctx['up']*100:.0f} / SHORT %{ctx['down']*100:.0f}",cutoff=cutoff)
+                label=("Tepki yükselişi" if md>0 else "Tepki düşüşü") if ctx["transition"] else ("Yükseliş" if md>0 else "Düşüş" if md<0 else "Yatay / karışık")
+                REGIME.update(kind="up" if md>0 else "down" if md<0 else "neutral",label=label+f" · Hızlı LONG %{ctx['fast_up']*100:.0f} / SHORT %{ctx['fast_down']*100:.0f}",cutoff=cutoff)
                 v4.STATE.update(market=dict(REGIME))
                 for g,group in enumerate(groups(symbols),1):
                     for s in group:
@@ -320,9 +346,10 @@ ORIGINAL_PERF=v4.performance
 ORIGINAL_FIXED=v4.fixed_signals
 v4.performance=performance
 v4.fixed_signals=fixed
-v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.3 ENTRY LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
+v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.3.1 ENTRY LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
 v4.PAGE=v4.PAGE.replace(" · Detay '+d.covered+'/'+(d.selected||0)", " · İncelenen '+(d.attempted||0)+'/'+(d.selected||0)+' · Geçerli '+d.covered+' · Eksik '+(d.missing||0)+' · 15dk '+(d.detail||0)")
-v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3 ENTRY LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
+v4.PAGE=v4.PAGE.replace("a.symbol+' · '+a.side","a.symbol+' · '+a.side+(a.legacy?' · ESKİ SÜRÜM':' · V5.3.1')").replace("render('active',d.fixed.active,fresh)","render('active',d.fixed.active.slice().sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh)")
+v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.1 ENTRY LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
 def selftest():
     import tempfile
     old=v4.DB
@@ -361,6 +388,12 @@ def selftest():
     assert market_context(b,[b]*8+[dict(d=-1)]*2,10)["direction"]==1
     assert market_context(b,[dict(d=-1)]*10,10)["direction"]==0
     assert market_context(b,[b]*3,10) is None
+    recovery=dict(b,fast=1,d=0)
+    coins=[dict(d=-1,fast=1)]*6+[dict(d=-1,fast=0)]*4
+    ctx=market_context(recovery,coins,10)
+    assert ctx["transition"]==1 and coin_direction(coins[0],ctx)==1
+    assert fast_direction([90+i*.5 for i in range(30)],103,100,1)==1
+    assert fast_direction([110-i*.5 for i in range(30)],97,100,1)==-1
     check=dict(d=1,entry=100,entry_qa=1,tp1=103)
     assert entry_fresh(check,100.2) and not entry_fresh(check,101) and not entry_fresh(check,99)
     check=dict(d=-1,entry=100,entry_qa=1,tp1=97)
@@ -370,7 +403,7 @@ def selftest():
     assert len(ordered)==519 and set(ordered)==sample
     parts=groups(ordered)
     assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
-    print("V5.3 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
+    print("V5.3.1 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
