@@ -8,6 +8,10 @@ FEE=v4.FEE
 SLIP=v4.SLIP
 v4.DB=os.getenv("CETO_V52_DB","data/guardian_v52.sqlite")
 STOP_MULT=1.25
+MIN_STOP_ATR=1.75
+MIN_GROSS_RR=1.25
+MAX_STOP_PCT=.045*STOP_MULT
+REVISION='V5.2-SL-LAB'
 RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Belirsiz / yatay","cutoff":0}
@@ -30,6 +34,18 @@ def regime(f):
     if not f:return 0
     d=f["d"]
     return d if d and d*(f["c"]-f["e"])>=0 and d*f["slope"]>=.15*f["A"] and abs(f["e"]-f["e50"])>=.35*f["A"] else 0
+def stop_geometry(entry,d,A,qa,base_risk,a,q,engine):
+    if d not in (-1,1) or min(entry,A,qa,base_risk)<=0:return None
+    tp1=entry+d*1.5*base_risk;tp2=entry+d*2.5*base_risk
+    structure=a[-5:] if engine=="Pullback" else q[-4:]
+    buffer=max(.20*A,.35*qa)
+    swing=min(b[3] for b in structure)-buffer if d>0 else max(b[2] for b in structure)+buffer
+    distance=max(base_risk*STOP_MULT,MIN_STOP_ATR*A,d*(entry-swing))
+    sl=entry-d*distance
+    if min(sl,tp1,tp2)<=0 or distance/entry>MAX_STOP_PCT:return None
+    if 2*base_risk/distance<MIN_GROSS_RR:return None
+    return sl,tp1,tp2
+
 def candidate(s,f,q,btc,live,cutoff,adaptive=False):
     if not f or not btc or len(q)<40:return None
     q=q[-40:]
@@ -63,19 +79,25 @@ def candidate(s,f,q,btc,live,cutoff,adaptive=False):
     score=score-(3 if d<0 else -3)
     if score<threshold or not .003<=risk/entry<=.045 or abs(entry-c)/c>.01 or abs(entry-c)>A or (engine=="Pullback" and room<1):return None
     if abs(entry-live)/live>.01 or abs(entry-live)>A:return None
-    sl=entry-d*risk*STOP_MULT;tp1=entry+d*1.5*risk;tp2=entry+d*2.5*risk
-    if min(entry,sl,tp1,tp2)<=0:return None
+    geometry=stop_geometry(entry,d,A,qa,risk,a,q,engine)
+    if geometry is None:return None
+    sl,tp1,tp2=geometry
     return dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine=engine,cutoff=cutoff,price=live,market_regime=m,entry_atr=A)
 def init():
     v4.init()
     with v4.db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS metadata(s TEXT,t INTEGER,engine TEXT,regime TEXT,nom REAL,PRIMARY KEY(s,t))")
+        c.execute("CREATE TABLE IF NOT EXISTS revisions(s TEXT,t INTEGER,revision TEXT NOT NULL,PRIMARY KEY(s,t))")
         c.execute("CREATE TABLE IF NOT EXISTS audit(s TEXT,t INTEGER,d INTEGER,tp1 REAL,tp2 REAL,last INTEGER,deadline INTEGER,one INTEGER DEFAULT 0,two INTEGER DEFAULT 0,done INTEGER DEFAULT 0,PRIMARY KEY(s,t))")
-def nominal(entry,sl):return min(CAP,RISK*entry/abs(entry-sl))
+def nominal(entry,sl,d=None):
+    if d is None:d=1 if sl<entry else -1
+    loss=-d*(sl*(1-d*SLIP)-entry*(1+d*SLIP))/entry+FEE*(1+sl/entry)
+    return min(CAP,RISK/loss)
 def add(r,eligible):
     with v4.LOCK,v4.db() as c:
         cur=c.execute("INSERT OR IGNORE INTO paper(s,t,d,entry,sl,tp1,tp2,score,status,last) VALUES(?,?,?,?,?,?,?,?,?,?)",(r["symbol"],eligible,r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],"WAIT",eligible-Q))
         if cur.rowcount:
+            c.execute("INSERT INTO revisions VALUES(?,?,?)",(r["symbol"],eligible,REVISION))
             c.execute("INSERT INTO metadata VALUES(?,?,?,?,?)",(r["symbol"],eligible,r["engine"],{1:"UP",-1:"DOWN",0:"NEUTRAL"}[r.get("market_regime",r["d"])],nominal(r["entry"],r["sl"])))
         return bool(cur.rowcount)
 def fetchbars(s,interval,limit,cutoff,start=None):
@@ -86,7 +108,8 @@ def fetchbars(s,interval,limit,cutoff,start=None):
 def advance(s,rows):
     with v4.LOCK,v4.db() as c:
         for t,d,e,sl,tp1,tp2,status,last,hit,pnl in c.execute("SELECT t,d,entry,sl,tp1,tp2,status,last,hit,pnl FROM paper WHERE s=? AND status IN ('WAIT','OPEN')",(s,)).fetchall():
-            nom=nominal(e,sl)
+            saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
+            nom=saved[0] if saved else min(CAP,RISK*e/abs(e-sl))
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -126,6 +149,9 @@ def performance():
         n,one,two=c.execute("SELECT count(*),coalesce(sum(one),0),coalesce(sum(two),0) FROM audit WHERE done=1").fetchone()
         pending=c.execute("SELECT count(*) FROM audit WHERE done=0").fetchone()[0]
         out["stop_audit"]=dict(complete=n,tp1=one,tp2=two,pending=pending)
+        out["revisions"]={}
+        for revision,n,net,wins,stops in c.execute("SELECT coalesce(r.revision,'V5.2 eski'),count(*),sum(p.pnl),sum(p.pnl>0),sum(p.status='STOP' AND p.hit=0) FROM paper p LEFT JOIN revisions r ON r.s=p.s AND r.t=p.t WHERE p.status IN ('STOP','TP2','TIME') GROUP BY coalesce(r.revision,'V5.2 eski')"):
+            out["revisions"][revision]=dict(n=n,net=round(net,2),wins=wins,stops=stops)
         out["engines"]={}
         for engine,n,net,wins in c.execute("SELECT m.engine,count(*),sum(p.pnl),sum(p.pnl>0) FROM paper p JOIN metadata m ON m.s=p.s AND m.t=p.t WHERE p.status IN ('STOP','TP2','TIME') GROUP BY m.engine"):
             out["engines"][engine]=dict(n=n,net=round(net,2),wins=wins)
@@ -224,9 +250,9 @@ ORIGINAL_PERF=v4.performance
 ORIGINAL_FIXED=v4.fixed_signals
 v4.performance=performance
 v4.fixed_signals=fixed
-v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.2 LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • %25 geniş stop · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
+v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.2 SL LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
 v4.PAGE=v4.PAGE.replace(" · Detay '+d.covered+'/'+(d.selected||0)", " · İncelenen '+(d.attempted||0)+'/'+(d.selected||0)+' · Geçerli '+d.covered+' · Eksik '+(d.missing||0)+' · 15dk '+(d.detail||0)")
-v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.2 LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));let l=el('ledger');")
+v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.2 SL LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
 def selftest():
     import tempfile
     old=v4.DB
@@ -236,7 +262,19 @@ def selftest():
             t=H*100
             r=dict(symbol="TEST",d=1,entry=100,sl=95,tp1=106,tp2=110,score=90,engine="Pullback")
             assert add(r,t) and not add(r,t)
-            assert nominal(100,95)==80
+            assert 0<nominal(100,95)<80
+            bars=[(0,100,100.5,99.5,100,1)]*5
+            for d in (1,-1):
+                result=stop_geometry(100,d,1,.3,1.1,bars,bars,"Breakout")
+                assert result and abs(abs(100-result[0])-1.75)<1e-9
+                assert abs(result[1]-(100+d*1.65))<1e-9
+                assert abs(result[2]-(100+d*2.75))<1e-9
+                sl=result[0];n=nominal(100,sl,d)
+                loss=n*(-d*(sl*(1-d*SLIP)-100*(1+d*SLIP))/100+FEE*(1+sl/100))
+                assert loss<=RISK+1e-9
+            wide=[(0,100,104,96,100,1)]*5
+            assert stop_geometry(100,1,1,.3,1.1,wide,wide,"Pullback") is None
+            assert stop_geometry(100,-1,1,.3,1.1,wide,wide,"Pullback") is None
             advance("TEST",[(t,100,101,99,100,1),(t+Q,100,107,99,106,1)])
             assert fixed()["active"][0]["effective_sl"]==100
             advance("TEST",[(t+2*Q,105,106,99,100,1)])
