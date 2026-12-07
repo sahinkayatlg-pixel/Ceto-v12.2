@@ -11,7 +11,7 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V5.3.2-DISCOVERY-LAB'
+REVISION='V16.5-BALANCED-LAB'
 RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Piyasa verisi bekleniyor","cutoff":0}
@@ -97,25 +97,32 @@ def discovery(f,btc):
             (four>0 and r[0][1]>.35 and recent>0)):
             out.append(d)
     return out
-def final_direction(f,btc,ctx,d,q):
-    r=relative_strength(f,btc,d)
-    if not r or len(q)<40:return None
-    A=f["A"];c=q[-1][4]
-    if d*(c-q[-5][4])<=0 or d*(c-q[-9][4])<=0:return None
-    # Strong existing gate remains available; early candidates get an independent final gate.
-    old=direction_gate(f,btc,ctx)
-    if old and coin_direction(f,ctx)==d:return old
-    if r[0][0]<=0 or d*(c-f["e"])<-.25*A:return None
-    opposing=ctx["direction"]==-d or ctx.get("fast_btc")==-d
+def final_direction(f,btc,ctx,d,q,bq=None):
+    if len(q)<40 or not bq or len(bq)<40 or q[-1][0]!=bq[-1][0]:return None
+    qa=atr(q);A=f["A"];c=q[-1][4];cl=[b[4] for b in q];bl=[b[4] for b in bq]
+    if qa<=0:return None
+    e9=ema(cl,9);e21=ema(cl,21)
+    # A pullback can be negative over 1h without invalidating a 2-3h trend.
+    if d*(e9-e21)<=0 or d*(c-e9)<=0 or d*(c-cl[-9])<.2*qa:return None
+    def change(xs,n):return 100*(xs[-1]/xs[-1-n]-1)
+    own2=d*change(cl,8);own4=d*change(cl,16)
+    rel2=d*(change(cl,8)-change(bl,8));rel4=d*(change(cl,16)-change(bl,16))
+    btc_fast=0
+    be9=ema(bl,9);be21=ema(bl,21);ba=atr(bq)
+    for side in (1,-1):
+        if side*(be9-be21)>0 and side*(bl[-1]-bl[-9])>.35*ba:btc_fast=side
+    market_side=ctx["direction"] or btc_fast
+    opposing=market_side==-d or btc_fast==-d
     if opposing:
-        if r[0][1]<.6 or r[1][1]<1.0 or f["vol"]<1.2:return None
-        return "Erken ayrışma",17
-    if ctx["direction"]==d and (f.get("fast")==d or d*(f["c"]-f["e"])>0):
-        return "Erken trend",19
-    if r[0][1]>=.3 and f["vol"]>=1.05:
-        return "Erken ayrışma",17
-    if ctx.get("fast_btc")==d and r[0][0]>.4 and f["vol"]>=1.0:
-        return "Erken tepki",18
+        # A genuine counter-market coin must rise/fall on its own, not merely outperform.
+        if own2<=0 or own4<=0 or rel2<.40 or rel4<.65:return None
+        if mean([b[5] for b in q[-4:]])<1.05*mean([b[5] for b in q[-24:-4]]):return None
+        return "Ayrışma",17
+    if market_side==d and (own4>0 or f["d"]==d or f.get("fast")==d):
+        return "Trend / tepki",20
+    if own2>0 and own4>0 and rel2>=.15 and rel4>=.25:return "Bağımsız yön",18
+    # In a flat market, a persistent coin trend remains eligible even if BTC is also flat.
+    if market_side==0 and own4>0 and f["d"]==d:return "Yatay trend",18
     return None
 def direction_gate(f,btc,ctx):
     d=coin_direction(f,ctx)
@@ -139,27 +146,28 @@ def entry_setup(q,d,A):
     c=last[4];qe=ema([b[4] for b in q],9);qe21=ema([b[4] for b in q],21)
     prev_e=ema([b[4] for b in q[:-1]],9)
     span=last[2]-last[3];body=d*(c-last[1])
-    if span<=0 or body<.2*qa or body/span<.35 or d*(qe-qe21)<=0 or d*(c-qe)<=0:return None
-    if (last[2]-c if d>0 else c-last[3])/span>.30:return None
-    if d*(c-qe)>1.0*qa or body>1.5*qa:return None
+    if span<=0 or body<.12*qa or body/span<.25 or d*(qe-qe21)<=0 or d*(c-qe)<=0:return None
+    if (last[2]-c if d>0 else c-last[3])/span>.40:return None
+    if d*(c-qe)>1.25*qa or body>1.5*qa:return None
     vol=last[5]/max(1e-12,mean([b[5] for b in q[-21:-1]]))
-    if vol<1.05:return None
+    if vol<.85:return None
     older=q[-16:-4]
     level=max(b[2] for b in older) if d>0 else min(b[3] for b in older)
     broke=any(d*(b[4]-level)>.1*qa for b in q[-4:-1])
     retest=min(b[3] for b in q[-2:]) if d>0 else max(b[2] for b in q[-2:])
-    if broke and abs(retest-level)<=.4*qa and .1*qa<d*(c-level)<=.8*qa and vol>=1.2:
+    if broke and abs(retest-level)<=.5*qa and .05*qa<d*(c-level)<=.9*qa and vol>=1.05:
         return "Retest",level,qa,vol,30
-    touch=prev[3] if d>0 else prev[2]
-    if abs(touch-prev_e)<=.5*qa and d*(c-(prev[2] if d>0 else prev[3]))>0:
-        return "Pullback",qe,qa,vol,28
+    touch=min(b[3] for b in q[-3:]) if d>0 else max(b[2] for b in q[-3:])
+    # Confirm recovery from the EMA zone; do not require an unusually large breakout candle.
+    if abs(touch-prev_e)<=.65*qa and d*(c-prev[4])>.05*qa and d*(c-qe)>.05*qa:
+        return "Pullback",qe,qa,vol,29
     return None
 def entry_fresh(r,price):
     if price<=0:return False
     d=r["d"];entry=r["entry"];qa=r["entry_qa"]
     delta=d*(price-entry)
     return -.15*qa<=delta<=.75*qa and abs(price-entry)/entry<=.005 and d*(r["tp1"]-price)>.6*qa
-def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None):
+def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
     def reject(reason):
         if reasons is not None:reasons[reason]=reasons.get(reason,0)+1
         return None
@@ -170,7 +178,7 @@ def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None):
     directions=discovery(f,btc)
     if not directions:return reject("Ön tarama: momentum yok")
     for d in directions:
-        gate=final_direction(f,btc,ctx,d,q)
+        gate=final_direction(f,btc,ctx,d,q,bq)
         if gate is None:failed.append("Yön / ayrışma teyidi");continue
         mode,market_score=gate
         setup=entry_setup(q,d,A)
@@ -186,16 +194,17 @@ def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None):
         room=d*((f["hi"] if d>0 else f["lo"])-entry)
         if room<abs(tp1-entry):failed.append("Hedef için alan yok");continue
         strength=relative_strength(f,btc,d)
-        coin_score=15+5*clamp(max(d*f["slope"]/A,.6 if mode=="Tepki" or mode.startswith("Erken") else 0))+5*clamp(strength[0][0]/2)
-        volume_score=10+5*clamp((vol-1.05)/.95)
+        coin_score=17+4*clamp(d*f["slope"]/A)+4*clamp(d*(c-q[-9][4])/A)
+        volume_score=11+4*clamp((vol-.85)/.8)
         risk_score=6+4*clamp((2*base/abs(entry-sl)-MIN_GROSS_RR)/.35)
         score=round(entry_score+market_score+coin_score+volume_score+risk_score)
-        if score<(88 if "ayrışma" in mode.lower() else 85):failed.append("Puan yetersiz");continue
+        if score<(85 if "ayrışma" in mode.lower() else 82):failed.append("Puan yetersiz");continue
         rr=dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine=mode+" / "+engine,cutoff=cutoff,price=live,market_regime=ctx["direction"],entry_atr=A,entry_qa=qa)
         if not entry_fresh(rr,live):failed.append("Giriş fiyatı kaçtı");continue
         if best is None or score>best["score"]:best=rr
     if best:return best
-    return reject(failed[-1] if failed else "Ön tarama: momentum yok")
+    stages=["Yön / ayrışma teyidi","15dk giriş teyidi","Geç giriş / EMA uzaklığı","Stop mesafesi","Stop / risk-getiri","Hedef için alan yok","Puan yetersiz","Giriş fiyatı kaçtı"]
+    return reject(max(failed,key=lambda x:stages.index(x)) if failed else "Ön tarama: momentum yok")
 def init():
     v4.init()
     with v4.db() as c:
@@ -225,7 +234,7 @@ def advance(s,rows):
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
             nom=saved[0] if saved else min(CAP,RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB",REVISION) else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -369,6 +378,12 @@ def collector():
                 label=("Tepki yükselişi" if md>0 else "Tepki düşüşü") if ctx["transition"] else ("Yükseliş" if md>0 else "Düşüş" if md<0 else "Yatay / karışık")
                 REGIME.update(kind="up" if md>0 else "down" if md<0 else "neutral",label=label+f" · Hızlı LONG %{ctx['fast_up']*100:.0f} / SHORT %{ctx['fast_down']*100:.0f}",cutoff=cutoff,asof=v4.now(),headline=label,fast_up=ctx["fast_up"],fast_down=ctx["fast_down"])
                 v4.STATE.update(market=dict(REGIME))
+                btc_quarters={}
+                def btc_q(quarter):
+                    if quarter not in btc_quarters:btc_quarters[quarter]=fetchbars("BTCUSDT","15m",40,quarter)
+                    rows=btc_quarters[quarter]
+                    if len(rows)!=40 or rows[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(rows,rows[1:])):raise RuntimeError("BTC 15dk veri eksik; sinyal yok")
+                    return rows
                 for g,group in enumerate(groups(symbols),1):
                     for s in group:
                         if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; yeni kapanışta yeniden taranacak")
@@ -384,7 +399,7 @@ def collector():
                                 missing+=1;count("Eksik 15dk veri")
                             else:
                                 covered+=1;detail+=1
-                                r=candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons)
+                                r=candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
                                 if r:candidates.append(r)
                         attempted+=1
                         v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
@@ -400,7 +415,7 @@ def collector():
                 for old in sorted(candidates,key=lambda r:-r["score"])[:30]:
                     sym=old["symbol"]
                     q=fetchbars(sym,"15m",40,quarter)
-                    r=candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons)
+                    r=candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
                     if r:checked.append(r)
                 final_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 candidates=[r for r in checked if entry_fresh(r,final_prices.get(r["symbol"],0))]
@@ -441,6 +456,13 @@ v4.PAGE=v4.PAGE.replace("ÇETO Guardian V5.3.2 DISCOVERY LAB","TolgFutures V16.5
 v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian V5.3.2 DISCOVERY LAB Performans","TolgFutures V16.5 Performans")
 
 def selftest():
+    # Closed 15m bars: aligned trend, pullback allowed, wrong side rejected.
+    def synthetic(step):
+        return [(i*Q,100+i*step-.05,100+i*step+.2,100+i*step-.2,100+i*step,100) for i in range(40)]
+    q=synthetic(.15);bq=synthetic(.05);ff=dict(A=1,d=1,fast=1)
+    assert final_direction(ff,{},dict(direction=1),1,q,bq) is not None
+    assert final_direction(ff,{},dict(direction=1),-1,q,bq) is None
+    assert final_direction(ff,{},dict(direction=1),1,q,bq[:-1]) is None
     assert "setInterval(refresh,5000)</script><script>let dashBusy=false;" in v4.PAGE
     assert v4.PAGE.count("<script>")==v4.PAGE.count("</script>")==2
     import tempfile
