@@ -11,7 +11,7 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V5.3.1-REVERSAL-LAB'
+REVISION='V5.3.2-DISCOVERY-LAB'
 RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Belirsiz / yatay","cutoff":0}
@@ -64,7 +64,7 @@ def market_context(btc,fs,total):
     breadth=1 if up>=.55 and up-down>=.20 else -1 if down>=.55 and down-up>=.20 else 0
     fu=sum(f.get("fast",0)==1 for f in valid)/len(valid)
     fd=sum(f.get("fast",0)==-1 for f in valid)/len(valid)
-    fb=1 if fu>=.45 and fu-fd>=.20 else -1 if fd>=.45 and fd-fu>=.20 else 0
+    fb=1 if fu>=.20 and fu-fd>=.15 else -1 if fd>=.20 and fd-fu>=.15 else 0
     bf=btc.get("fast",0)
     # Fast recovery confirmed by broad participation; not a claim of long-term reversal.
     transition=bf if bf and bf==fb and (b!=bf or breadth!=bf) else 0
@@ -80,6 +80,42 @@ def relative_strength(f,btc,d):
     if len(a)<25 or len(b)<25:return None
     def ret(rows,n):return 100*(rows[-1][4]/rows[-1-n][4]-1)
     return [(d*ret(a,n),d*(ret(a,n)-ret(b,n))) for n in (4,12,24)]
+def discovery(f,btc):
+    # Discovery only: no 4h EMA alignment or mandatory 24h outperformance.
+    if not f or not btc:return []
+    a=f["a"];A=f["A"];c=f["c"]
+    if len(a)<25 or A<=0:return []
+    out=[]
+    for d in (1,-1):
+        r=relative_strength(f,btc,d)
+        if not r:continue
+        recent=d*(c-a[-2][4]);four=d*(c-a[-5][4])
+        if (f.get("fast")==d or f["d"]==d or
+            (four>.45*A and recent>-.25*A) or
+            (recent>.35*A and d*(c-f["e"])>0) or
+            (four>0 and r[0][1]>.35 and recent>0)):
+            out.append(d)
+    return out
+def final_direction(f,btc,ctx,d,q):
+    r=relative_strength(f,btc,d)
+    if not r or len(q)<40:return None
+    A=f["A"];c=q[-1][4]
+    if d*(c-q[-5][4])<=0 or d*(c-q[-9][4])<=0:return None
+    # Strong existing gate remains available; early candidates get an independent final gate.
+    old=direction_gate(f,btc,ctx)
+    if old and coin_direction(f,ctx)==d:return old
+    if r[0][0]<=0 or d*(c-f["e"])<-.25*A:return None
+    opposing=ctx["direction"]==-d or ctx.get("fast_btc")==-d
+    if opposing:
+        if r[0][1]<.6 or r[1][1]<1.0 or f["vol"]<1.2:return None
+        return "Erken ayrışma",17
+    if ctx["direction"]==d and (f.get("fast")==d or d*(f["c"]-f["e"])>0):
+        return "Erken trend",19
+    if r[0][1]>=.3 and f["vol"]>=1.05:
+        return "Erken ayrışma",17
+    if ctx.get("fast_btc")==d and r[0][0]>.4 and f["vol"]>=1.0:
+        return "Erken tepki",18
+    return None
 def direction_gate(f,btc,ctx):
     d=coin_direction(f,ctx)
     if not d or d*(f["c"]-f["e50"])<=0:return None
@@ -122,34 +158,43 @@ def entry_fresh(r,price):
     d=r["d"];entry=r["entry"];qa=r["entry_qa"]
     delta=d*(price-entry)
     return -.15*qa<=delta<=.75*qa and abs(price-entry)/entry<=.005 and d*(r["tp1"]-price)>.6*qa
-def candidate(s,f,q,btc,live,cutoff,ctx,quarter):
-    if not f or not btc or not ctx or len(q)<40 or live<=0:return None
+def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None):
+    def reject(reason):
+        if reasons is not None:reasons[reason]=reasons.get(reason,0)+1
+        return None
+    if not f or not btc or not ctx or len(q)<40 or live<=0:return reject("Eksik veri")
     q=q[-40:]
-    if q[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(q,q[1:])):return None
-    d=coin_direction(f,ctx);A=f["A"];a=f["a"]
-    gate=direction_gate(f,btc,ctx)
-    if gate is None:return None
-    mode,market_score=gate
-    setup=entry_setup(q,d,A)
-    if not setup:return None
-    engine,entry,qa,vol,entry_score=setup
-    c=q[-1][4]
-    if d*(c-f["e"])>1.5*A or d*(c-f["e"])<-.4*A:return None
-    base=max(1.1*A,d*(entry-(min(b[3] for b in q[-8:])-.15*qa if d>0 else max(b[2] for b in q[-8:])+.15*qa)))
-    if not .003<=base/entry<=.045:return None
-    geometry=stop_geometry(entry,d,A,qa,base,a,q,engine)
-    if not geometry:return None
-    sl,tp1,tp2=geometry
-    room=d*((f["hi"] if d>0 else f["lo"])-entry)
-    if room<abs(tp1-entry):return None
-    strength=relative_strength(f,btc,d)
-    coin_score=15+5*clamp(max(d*f["slope"]/A, .6 if mode=="Tepki" else 0))+5*clamp(strength[0][0]/2)
-    volume_score=10+5*clamp((vol-1.05)/.95)
-    risk_score=6+4*clamp((2*base/abs(entry-sl)-MIN_GROSS_RR)/.35)
-    score=round(entry_score+market_score+coin_score+volume_score+risk_score)
-    if score<(88 if mode=="Ayrışma" else 85):return None
-    r=dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine=mode+" / "+engine,cutoff=cutoff,price=live,market_regime=ctx["direction"],entry_atr=A,entry_qa=qa)
-    return r if entry_fresh(r,live) else None
+    if q[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(q,q[1:])):return reject("Eksik veri")
+    A=f["A"];a=f["a"];best=None;failed=[]
+    directions=discovery(f,btc)
+    if not directions:return reject("Ön tarama: momentum yok")
+    for d in directions:
+        gate=final_direction(f,btc,ctx,d,q)
+        if gate is None:failed.append("Yön / ayrışma teyidi");continue
+        mode,market_score=gate
+        setup=entry_setup(q,d,A)
+        if not setup:failed.append("15dk giriş teyidi");continue
+        engine,entry,qa,vol,entry_score=setup
+        c=q[-1][4]
+        if d*(c-f["e"])>1.5*A or d*(c-f["e"])<-.4*A:failed.append("Geç giriş / EMA uzaklığı");continue
+        base=max(1.1*A,d*(entry-(min(b[3] for b in q[-8:])-.15*qa if d>0 else max(b[2] for b in q[-8:])+.15*qa)))
+        if not .003<=base/entry<=.045:failed.append("Stop mesafesi");continue
+        geometry=stop_geometry(entry,d,A,qa,base,a,q,engine)
+        if not geometry:failed.append("Stop / risk-getiri");continue
+        sl,tp1,tp2=geometry
+        room=d*((f["hi"] if d>0 else f["lo"])-entry)
+        if room<abs(tp1-entry):failed.append("Hedef için alan yok");continue
+        strength=relative_strength(f,btc,d)
+        coin_score=15+5*clamp(max(d*f["slope"]/A,.6 if mode=="Tepki" or mode.startswith("Erken") else 0))+5*clamp(strength[0][0]/2)
+        volume_score=10+5*clamp((vol-1.05)/.95)
+        risk_score=6+4*clamp((2*base/abs(entry-sl)-MIN_GROSS_RR)/.35)
+        score=round(entry_score+market_score+coin_score+volume_score+risk_score)
+        if score<(88 if "ayrışma" in mode.lower() else 85):failed.append("Puan yetersiz");continue
+        rr=dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine=mode+" / "+engine,cutoff=cutoff,price=live,market_regime=ctx["direction"],entry_atr=A,entry_qa=qa)
+        if not entry_fresh(rr,live):failed.append("Giriş fiyatı kaçtı");continue
+        if best is None or score>best["score"]:best=rr
+    if best:return best
+    return reject(failed[-1] if failed else "Ön tarama: momentum yok")
 def init():
     v4.init()
     with v4.db() as c:
@@ -179,7 +224,7 @@ def advance(s,rows):
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
             nom=saved[0] if saved else min(CAP,RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB",REVISION) else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -276,8 +321,9 @@ def collector():
                 btc=load("BTCUSDT");d=regime(btc)
                 REGIME.update(kind="up" if d>0 else "down" if d<0 else "neutral",label="Yükseliş · LONG öncelikli" if d>0 else "Düşüş · SHORT öncelikli" if d<0 else "Yatay · İki yönlü seçici tarama",cutoff=cutoff)
                 symbols=scan_universe(universe,tick)
-                candidates=[];covered=0;attempted=0;missing=0;detail=0
-                v4.STATE.update(universe=len(universe),covered=0,selected=len(symbols),attempted=0,missing=0,detail=0,market=dict(REGIME))
+                candidates=[];covered=0;attempted=0;missing=0;detail=0;reasons={};started=time.monotonic()
+                def count(reason,n=1):reasons[reason]=reasons.get(reason,0)+n
+                v4.STATE.update(universe=len(universe),covered=0,selected=len(symbols),attempted=0,missing=0,detail=0,rejections={},scan_seconds=0,market=dict(REGIME))
                 if not btc:raise RuntimeError("BTC geçmişi eksik; sinyal üretilmedi")
                 fs={}
                 for i,s in enumerate(symbols,1):
@@ -296,45 +342,52 @@ def collector():
                         if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; yeni kapanışta yeniden taranacak")
                         f=fs[s]
                         if not f or s not in prices:
-                            missing+=1
-                        elif not direction_gate(f,btc,ctx):
-                            covered+=1
+                            missing+=1;count("Eksik saatlik veri")
+                        elif not discovery(f,btc):
+                            covered+=1;count("Ön tarama: momentum yok")
                         else:
                             quarter=v4.now()//Q*Q
                             q=fetchbars(s,"15m",40,quarter);time.sleep(.15)
                             if len(q)<40 or q[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(q,q[1:])):
-                                missing+=1
+                                missing+=1;count("Eksik 15dk veri")
                             else:
                                 covered+=1;detail+=1
-                                r=candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter)
+                                r=candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons)
                                 if r:candidates.append(r)
                         attempted+=1
-                        v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail)
+                        v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
                         with v4.SCAN_LOCK:v4.SCAN_STATUS.update(message=f"Grup {g}/8 · {attempted}/{len(symbols)} incelendi · {missing} eksik veri")
                 fresh_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 with v4.LOCK:
                     v4.PRICES.clear();v4.PRICES.update(fresh_prices)
+                before=len(candidates)
                 candidates=[r for r in candidates if entry_fresh(r,fresh_prices.get(r["symbol"],0))]
+                if before>len(candidates):count("Son fiyat teyidi",before-len(candidates))
                 checked=[]
                 quarter=v4.now()//Q*Q
                 for old in sorted(candidates,key=lambda r:-r["score"])[:30]:
                     sym=old["symbol"]
                     q=fetchbars(sym,"15m",40,quarter)
-                    r=candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter)
+                    r=candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons)
                     if r:checked.append(r)
                 final_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 candidates=[r for r in checked if entry_fresh(r,final_prices.get(r["symbol"],0))]
-                if v4.now()//Q*Q!=quarter:candidates=[]
+                if len(checked)>len(candidates):count("Son fiyat teyidi",len(checked)-len(candidates))
+                if v4.now()//Q*Q!=quarter:
+                    if candidates:count("Mum değişti",len(candidates))
+                    candidates=[]
                 if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; tekrar taranacak")
                 # No retroactive fills: earliest first complete quarter after scan.
                 eligible=(v4.now()//Q+1)*Q
                 new=0
                 for r in sorted(candidates,key=lambda r:(-r["score"],r["symbol"])):
-                    if new>=10:break
+                    if new>=10:count("Sinyal kotası");continue
                     if add(r,eligible):new+=1
+                    else:count("Aktif / mükerrer işlem")
                 last_hour=cutoff
                 with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
-                v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail)
+                v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
+                print(f"{REVISION} scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
             with v4.db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
             v4.STATE.update(phase="ready",universe=len(universe),updated=v4.now(),error="",market=dict(REGIME),ws=0)
         except Exception as e:
@@ -346,10 +399,11 @@ ORIGINAL_PERF=v4.performance
 ORIGINAL_FIXED=v4.fixed_signals
 v4.performance=performance
 v4.fixed_signals=fixed
-v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.3.1 ENTRY LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
+v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.3.2 DISCOVERY LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
 v4.PAGE=v4.PAGE.replace(" · Detay '+d.covered+'/'+(d.selected||0)", " · İncelenen '+(d.attempted||0)+'/'+(d.selected||0)+' · Geçerli '+d.covered+' · Eksik '+(d.missing||0)+' · 15dk '+(d.detail||0)")
-v4.PAGE=v4.PAGE.replace("a.symbol+' · '+a.side","a.symbol+' · '+a.side+(a.legacy?' · ESKİ SÜRÜM':' · V5.3.1')").replace("render('active',d.fixed.active,fresh)","render('active',d.fixed.active.slice().sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh)")
-v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.1 ENTRY LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
+v4.PAGE=v4.PAGE.replace("a.symbol+' · '+a.side","a.symbol+' · '+a.side+(a.legacy?' · ESKİ SÜRÜM':' · V5.3.2')").replace("render('active',d.fixed.active,fresh)","render('active',d.fixed.active.slice().sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh)")
+v4.PAGE=v4.PAGE.replace("render('active',d.fixed.active.slice()","el('scanmsg').textContent+=' · Süre '+(d.scan_seconds||0)+' sn'+(d.rejections?' · Eleme nedenleri: '+Object.entries(d.rejections).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(' | '):'');render('active',d.fixed.active.slice()")
+v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.2 DISCOVERY LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
 def selftest():
     import tempfile
     old=v4.DB
@@ -392,6 +446,12 @@ def selftest():
     coins=[dict(d=-1,fast=1)]*6+[dict(d=-1,fast=0)]*4
     ctx=market_context(recovery,coins,10)
     assert ctx["transition"]==1 and coin_direction(coins[0],ctx)==1
+    thin=[dict(d=-1,fast=1)]*23+[dict(d=-1,fast=-1)]+[dict(d=-1,fast=0)]*76
+    assert market_context(recovery,thin,100)["transition"]==1
+    rising=[(i,100+i*.2,101+i*.2,99+i*.2,100+i*.2,1) for i in range(25)]
+    flat=[(i,100,101,99,100,1) for i in range(25)]
+    assert 1 in discovery(dict(a=rising,A=1,c=104.8,e=104,d=0,fast=0),dict(a=flat))
+    assert discovery(dict(a=flat,A=1,c=100,e=100,d=0,fast=0),dict(a=flat))==[]
     assert fast_direction([90+i*.5 for i in range(30)],103,100,1)==1
     assert fast_direction([110-i*.5 for i in range(30)],97,100,1)==-1
     check=dict(d=1,entry=100,entry_qa=1,tp1=103)
@@ -403,7 +463,7 @@ def selftest():
     assert len(ordered)==519 and set(ordered)==sample
     parts=groups(ordered)
     assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
-    print("V5.3.1 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
+    print("V5.3.2 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
