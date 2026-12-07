@@ -14,7 +14,8 @@ MAX_STOP_PCT=.045*STOP_MULT
 REVISION='V5.3.2-DISCOVERY-LAB'
 RISK=4.0
 CAP=250.0
-REGIME={"kind":"neutral","label":"Belirsiz / yatay","cutoff":0}
+REGIME={"kind":"neutral","label":"Piyasa verisi bekleniyor","cutoff":0}
+BTC_SNAPSHOT={}
 def mean(a):return sum(a)/len(a)
 def ema(a,n):return v4.ema(a,n)
 def atr(a):return mean([max(b[2]-b[3],abs(b[2]-a[i-1][4]),abs(b[3]-a[i-1][4])) for i,b in enumerate(a) if i>=len(a)-14])
@@ -289,6 +290,37 @@ def scan_universe(universe,tick):
 def groups(symbols):
     return [symbols[i::8] for i in range(8)]
 
+def remember_btc(tick):
+    for x in tick:
+        if x.get("symbol")!="BTCUSDT":continue
+        try:
+            price=float(x["lastPrice"]);change=float(x["priceChangePercent"])
+            stamp=int(x.get("closeTime",0))
+            if price>0 and math.isfinite(price) and math.isfinite(change):
+                with v4.LOCK:
+                    BTC_SNAPSHOT.update(price=price,change=change,asof=stamp,observed=v4.now(),source="REST")
+        except (ValueError,TypeError,KeyError):pass
+        break
+
+def dashboard():
+    with v4.LOCK:btc=dict(BTC_SNAPSHOT)
+    with market.TICK_LOCK:
+        item=market.TICKS.get("BTCUSDT")
+        if item and 0<=time.time()-item[0]<10:
+            try:
+                p=float(item[1]["lastPrice"]);change=float(item[1]["priceChangePercent"])
+                if p>0 and math.isfinite(p) and math.isfinite(change):
+                    btc=dict(price=p,change=change,asof=int(item[0]*1000),source="WebSocket")
+            except (ValueError,TypeError,KeyError):pass
+    def summary(row):
+        n,w,l,net=row
+        return dict(closed=n,wins=w,losses=l,net=round(net,2),win_rate=round(100*w/n,2) if n else None)
+    with v4.db() as c:
+        sql="SELECT count(*),coalesce(sum(p.pnl>0),0),coalesce(sum(p.pnl<0),0),coalesce(sum(p.pnl),0) FROM paper p LEFT JOIN revisions r ON r.s=p.s AND r.t=p.t WHERE p.status IN ('STOP','TP2','TIME')"
+        alltime=summary(c.execute(sql).fetchone())
+        current=summary(c.execute(sql+" AND r.revision=?",(REVISION,)).fetchone())
+    return dict(btc=btc,market=dict(REGIME),alltime=alltime,current=current,asof=v4.now())
+
 def collector():
     universe=set();last_hour=None;universe_hour=None
     while True:
@@ -301,6 +333,7 @@ def collector():
                 universe={x["symbol"] for x in ex["symbols"] if x["status"]=="TRADING" and x["quoteAsset"]=="USDT" and x["contractType"]=="PERPETUAL" and x.get("underlyingType")=="COIN"}
                 universe_hour=cutoff
             tick=[x for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe]
+            remember_btc(tick)
             prices={x["symbol"]:float(x["lastPrice"]) for x in tick}
             with v4.LOCK:
                 v4.PRICES.clear();v4.PRICES.update(prices)
@@ -318,8 +351,7 @@ def collector():
                     if len(a)<205 or a[-1][0]!=cutoff-H or any(y[0]-x[0]!=H for x,y in zip(a,a[1:])):
                         a=fetchbars(s,"1h",240,cutoff);v4.store(s,a);time.sleep(.2)
                     return features(a,cutoff)
-                btc=load("BTCUSDT");d=regime(btc)
-                REGIME.update(kind="up" if d>0 else "down" if d<0 else "neutral",label="Yükseliş · LONG öncelikli" if d>0 else "Düşüş · SHORT öncelikli" if d<0 else "Yatay · İki yönlü seçici tarama",cutoff=cutoff)
+                btc=load("BTCUSDT")
                 symbols=scan_universe(universe,tick)
                 candidates=[];covered=0;attempted=0;missing=0;detail=0;reasons={};started=time.monotonic()
                 def count(reason,n=1):reasons[reason]=reasons.get(reason,0)+n
@@ -335,7 +367,7 @@ def collector():
                 if ctx is None:raise RuntimeError("Piyasa genişliği için veri yetersiz; sinyal yok")
                 md=ctx["direction"]
                 label=("Tepki yükselişi" if md>0 else "Tepki düşüşü") if ctx["transition"] else ("Yükseliş" if md>0 else "Düşüş" if md<0 else "Yatay / karışık")
-                REGIME.update(kind="up" if md>0 else "down" if md<0 else "neutral",label=label+f" · Hızlı LONG %{ctx['fast_up']*100:.0f} / SHORT %{ctx['fast_down']*100:.0f}",cutoff=cutoff)
+                REGIME.update(kind="up" if md>0 else "down" if md<0 else "neutral",label=label+f" · Hızlı LONG %{ctx['fast_up']*100:.0f} / SHORT %{ctx['fast_down']*100:.0f}",cutoff=cutoff,asof=v4.now(),headline=label,fast_up=ctx["fast_up"],fast_down=ctx["fast_down"])
                 v4.STATE.update(market=dict(REGIME))
                 for g,group in enumerate(groups(symbols),1):
                     for s in group:
@@ -404,6 +436,116 @@ v4.PAGE=v4.PAGE.replace(" · Detay '+d.covered+'/'+(d.selected||0)", " · İncel
 v4.PAGE=v4.PAGE.replace("a.symbol+' · '+a.side","a.symbol+' · '+a.side+(a.legacy?' · ESKİ SÜRÜM':' · V5.3.2')").replace("render('active',d.fixed.active,fresh)","render('active',d.fixed.active.slice().sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh)")
 v4.PAGE=v4.PAGE.replace("render('active',d.fixed.active.slice()","el('scanmsg').textContent+=' · Süre '+(d.scan_seconds||0)+' sn'+(d.rejections?' · Eleme nedenleri: '+Object.entries(d.rejections).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(' | '):'');render('active',d.fixed.active.slice()")
 v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.2 DISCOVERY LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
+# Branding only: strategy and revision history stay unchanged.
+v4.PAGE=v4.PAGE.replace("ÇETO Guardian V5.3.2 DISCOVERY LAB","TolgFutures V16.5").replace(" · V5.3.2'"," · V16.5'").replace("</style>",".dashboard{padding:14px;margin:12px 0;background:#172434;border:1px solid #32465b}.market-hero{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}.market-hero.up{background:#133b31;border-color:#73e2ba}.market-hero.down{background:#40252e;border-color:#ff8989}.market-hero.stale{background:#253449;border-color:#95a5ba}.market-name{display:block;font-size:25px;line-height:1.15;font-weight:850;margin:5px 0}.market-hero.up .market-name{color:#73e2ba}.market-hero.down .market-name{color:#ff8989}.market-hero.neutral .market-name{color:#f2ca80}.dash-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.dash-tile{background:#101722;padding:12px;border-radius:9px;min-width:0}.dash-tile b{display:block;font-size:23px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:4px 0}.dash-tile.wide{grid-column:1/-1}.dash-sub{font-size:12px;color:#abb8cd;line-height:1.45}.dash-positive{color:#73e2ba}.dash-negative{color:#ff8989}.dash-neutral{color:#e5edf7}.breadth{height:7px;background:#46566a;border-radius:7px;display:flex;overflow:hidden;margin-top:8px}.breadth span{display:block;height:100%}.breadth .up{background:#73e2ba}.breadth .down{background:#ff8989}.dash-foot{margin-top:10px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px}</style>",1).replace('<section><button id="scan">',"<section class=\"dashboard\"><div id=\"marketHero\" class=\"market-hero stale\"><small>GENEL PİYASA YÖNÜ</small><b class=\"market-name\" id=\"marketName\">Veri bekleniyor…</b><small id=\"marketBreadth\">BTC + altcoin katılımı</small><div class=\"breadth\"><span id=\"breadthUp\" class=\"up\"></span><span id=\"breadthDown\" class=\"down\"></span></div><div class=\"dash-sub\" id=\"marketTime\"></div></div><div class=\"dash-grid\"><div class=\"dash-tile wide\"><small>BTC / USDT · Binance Futures</small><b id=\"btcPrice\">—</b><span id=\"btcChange\">—</span><div class=\"dash-sub\" id=\"btcTime\">Fiyat bekleniyor</div></div><div class=\"dash-tile\"><small>Geçmiş başarı · Tümü</small><b id=\"allWin\">—</b><div class=\"dash-sub\" id=\"allCount\">Kapanan sanal işlemler</div></div><div class=\"dash-tile\"><small>Geçmiş net kâr · Tümü</small><b id=\"allNet\">—</b><div class=\"dash-sub\">Komisyon / kayma dahil</div></div><div class=\"dash-tile wide\"><small>Aktif algoritma · Ayrı performans</small><b id=\"currentWin\">—</b><div class=\"dash-sub\" id=\"currentCount\">Yeni sürüm sonuçları</div></div></div><div class=\"dash-foot\"><span id=\"dashStatus\">Bağlanıyor…</span><a href=\"/performance\">Detaylı performans →</a></div></section><section><button id=\"scan\">",1).replace("</script>","let dashBusy=false;const dashMoney=n=>(n>0?'+':'')+Number(n).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT',dashPct=n=>n==null?'—':'%'+Number(n).toLocaleString('tr-TR',{maximumFractionDigits:2}),dashTime=t=>t?new Date(t).toLocaleTimeString('tr-TR'):'—';function dashColor(id,n){el(id).className=n>0?'dash-positive':n<0?'dash-negative':'dash-neutral'}async function refreshDashboard(){if(dashBusy)return;dashBusy=true;try{let response=await fetch('/api/dashboard',{cache:'no-store'});if(!response.ok)throw Error(response.status);let d=await response.json(),m=d.market||{},b=d.btc||{},a=d.alltime,c=d.current;let marketFresh=m.asof&&d.asof-m.cutoff<4500000&&d.asof>=m.cutoff;el('marketHero').className='market-hero '+(marketFresh?m.kind:'stale');el('marketName').textContent=marketFresh?(m.kind==='up'?'▲ ':m.kind==='down'?'▼ ':'◆ ')+(m.headline||m.label):(m.headline?'ESKİ · '+m.headline:'Veri bekleniyor…');el('marketBreadth').textContent=m.fast_up==null?'BTC + altcoin katılımı':'Hızlı LONG '+dashPct(m.fast_up*100)+' · SHORT '+dashPct(m.fast_down*100);el('breadthUp').style.width=(100*(m.fast_up||0))+'%';el('breadthDown').style.width=(100*(m.fast_down||0))+'%';el('marketTime').textContent=m.asof?'Son piyasa analizi: '+dashTime(m.asof):'';let priceAge=b.asof?d.asof-b.asof:Infinity;el('btcPrice').textContent=b.price==null?'—':Number(b.price).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' 
+    import tempfile
+    old=v4.DB
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            v4.DB=td+"/test.sqlite";init()
+            t=H*100
+            r=dict(symbol="TEST",d=1,entry=100,sl=95,tp1=106,tp2=110,score=90,engine="Pullback")
+            assert add(r,t) and not add(r,t)
+            assert dashboard()["alltime"]["closed"]==0
+            assert "TolgFutures V16.5" in v4.PAGE and "marketHero" in v4.PAGE and "/api/dashboard" in v4.PAGE
+            assert 0<nominal(100,95)<80
+            bars=[(0,100,100.5,99.5,100,1)]*5
+            for d in (1,-1):
+                result=stop_geometry(100,d,1,.3,1.1,bars,bars,"Breakout")
+                assert result and abs(abs(100-result[0])-1.75)<1e-9
+                assert abs(result[1]-(100+d*1.65))<1e-9
+                assert abs(result[2]-(100+d*2.75))<1e-9
+                sl=result[0];n=nominal(100,sl,d)
+                loss=n*(-d*(sl*(1-d*SLIP)-100*(1+d*SLIP))/100+FEE*(1+sl/100))
+                assert loss<=RISK+1e-9
+            wide=[(0,100,104,96,100,1)]*5
+            assert stop_geometry(100,1,1,.3,1.1,wide,wide,"Pullback") is None
+            assert stop_geometry(100,-1,1,.3,1.1,wide,wide,"Pullback") is None
+            advance("TEST",[(t,100,101,99,100,1),(t+Q,100,107,99,106,1)])
+            assert fixed()["active"][0]["effective_sl"]==100
+            advance("TEST",[(t+2*Q,105,106,99,100,1)])
+            assert performance()["periods"]["all"]["wins"]==1
+            assert dashboard()["alltime"]["win_rate"]==100 and dashboard()["current"]["closed"]==1
+            r["symbol"]="LOSS";assert add(r,t)
+            advance("LOSS",[(t,100,101,94,95,1),(t+Q,96,111,96,110,1)])
+            assert performance()["periods"]["all"]["losses"]==1
+            with v4.db() as c:
+                assert c.execute("SELECT one,two FROM audit").fetchone()==(1,1)
+            assert regime(dict(d=1,c=101,e=100,e50=99,slope=.2,A=1))==1
+            assert regime(dict(d=1,c=99,e=100,e50=99,slope=.2,A=1))==0
+    finally:v4.DB=old
+    b=dict(d=1,c=101,e=100,e50=99,slope=.2,A=1)
+    assert market_context(b,[b]*8+[dict(d=-1)]*2,10)["direction"]==1
+    assert market_context(b,[dict(d=-1)]*10,10)["direction"]==0
+    assert market_context(b,[b]*3,10) is None
+    recovery=dict(b,fast=1,d=0)
+    coins=[dict(d=-1,fast=1)]*6+[dict(d=-1,fast=0)]*4
+    ctx=market_context(recovery,coins,10)
+    assert ctx["transition"]==1 and coin_direction(coins[0],ctx)==1
+    thin=[dict(d=-1,fast=1)]*23+[dict(d=-1,fast=-1)]+[dict(d=-1,fast=0)]*76
+    assert market_context(recovery,thin,100)["transition"]==1
+    rising=[(i,100+i*.2,101+i*.2,99+i*.2,100+i*.2,1) for i in range(25)]
+    flat=[(i,100,101,99,100,1) for i in range(25)]
+    assert 1 in discovery(dict(a=rising,A=1,c=104.8,e=104,d=0,fast=0),dict(a=flat))
+    assert discovery(dict(a=flat,A=1,c=100,e=100,d=0,fast=0),dict(a=flat))==[]
+    assert fast_direction([90+i*.5 for i in range(30)],103,100,1)==1
+    assert fast_direction([110-i*.5 for i in range(30)],97,100,1)==-1
+    check=dict(d=1,entry=100,entry_qa=1,tp1=103)
+    assert entry_fresh(check,100.2) and not entry_fresh(check,101) and not entry_fresh(check,99)
+    check=dict(d=-1,entry=100,entry_qa=1,tp1=97)
+    assert entry_fresh(check,99.8) and not entry_fresh(check,99) and not entry_fresh(check,101)
+    sample={f"S{i}" for i in range(519)}
+    ordered=scan_universe(sample,[{"symbol":"S1","quoteVolume":"0.01"}])
+    assert len(ordered)==519 and set(ordered)==sample
+    parts=groups(ordered)
+    assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
+    print("V5.3.2 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
+# Both engines share one market client and one rate limit, but keep separate ledgers.
+import shared_market as market
+import pump_radar_service as pump
+class CombinedHandler(v4.Handler):
+    def _pump_route(self, method):
+        path=v4.route(self.path)
+        if path not in ("/pump","/pump/api/radar","/pump/api/scan"):return False
+        old=self.path
+        try:
+            self.path={"/pump":"/","/pump/api/radar":"/api/radar","/pump/api/scan":"/api/scan"}[path]
+            if path=="/pump" and method in ("GET","HEAD"):
+                page=pump.PAGE.replace("'/api/radar'","'/pump/api/radar'").replace("'/api/scan'","'/pump/api/scan'").encode()
+                pump.Handler.send(self,page,"text/html; charset=utf-8",head=method=="HEAD")
+            elif path=="/pump/api/radar" and method in ("GET","HEAD"):
+                with pump.LOCK:data=dict(pump.STATE)
+                data["performance"]=pump.perf()
+                data["market_data"]=market.status()
+                pump.Handler.send(self,json.dumps(data,allow_nan=False).encode(),"application/json",head=method=="HEAD")
+            elif path=="/pump/api/scan" and method=="POST":
+                pump.Handler.do_POST(self)
+            else:self.send_error(405)
+        finally:self.path=old
+        return True
+    def send(self,*args,**kwargs):return pump.Handler.send(self,*args,**kwargs)
+    def do_GET(self):
+        if v4.route(self.path)=="/api/dashboard":
+            return self.send(json.dumps(dashboard(),allow_nan=False).encode(),"application/json")
+        if v4.route(self.path)=="/api/market-health":
+            return self.send(json.dumps(market.status()).encode(),"application/json")
+        if not self._pump_route("GET"):super().do_GET()
+    def do_HEAD(self):
+        if not self._pump_route("HEAD"):super().do_HEAD()
+    def do_POST(self):
+        if not self._pump_route("POST"):super().do_POST()
+if __name__=="__main__":
+    if "--self-test" in sys.argv:
+        selftest();pump.selftest();market.selftest()
+        assert v4.route("/pump/api/scan?x=1")=="/pump/api/scan"
+    else:
+        init();pump.init();market.install(v4)
+        threading.Thread(target=collector,daemon=True).start()
+        threading.Thread(target=pump.worker,daemon=True).start()
+        v4.ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),CombinedHandler).serve_forever()
+;el('btcChange').textContent=b.change==null?'—':(b.change>=0?'+':'')+Number(b.change).toFixed(2)+'% · 24s';dashColor('btcChange',b.change);el('btcTime').textContent=b.price==null?'Fiyat bekleniyor':(priceAge>=0&&priceAge<90000?'Güncel':'ESKİ FİYAT')+' · '+b.source+' · '+dashTime(b.asof);el('allWin').textContent=dashPct(a.win_rate);el('allCount').textContent=a.closed+' kapanan · '+a.wins+' kazanç / '+a.losses+' zarar';el('allNet').textContent=dashMoney(a.net);dashColor('allNet',a.net);el('currentWin').textContent=dashPct(c.win_rate);el('currentCount').textContent=c.closed+' kapanan · '+c.wins+' kazanç / '+c.losses+' zarar · '+dashMoney(c.net);el('dashStatus').textContent='Sanal işlem · '+dashTime(d.asof)}catch(e){el('dashStatus').textContent='Bağlantı hatası · veriler güncel olmayabilir';el('marketHero').className='market-hero stale';el('btcTime').textContent='Fiyat güncellenemedi'}finally{dashBusy=false}}refreshDashboard();setInterval(refreshDashboard,5000);</script>",1)
+v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian V5.3.2 DISCOVERY LAB Performans","TolgFutures V16.5 Performans")
+
 def selftest():
     import tempfile
     old=v4.DB
@@ -489,6 +631,8 @@ class CombinedHandler(v4.Handler):
         return True
     def send(self,*args,**kwargs):return pump.Handler.send(self,*args,**kwargs)
     def do_GET(self):
+        if v4.route(self.path)=="/api/dashboard":
+            return self.send(json.dumps(dashboard(),allow_nan=False).encode(),"application/json")
         if v4.route(self.path)=="/api/market-health":
             return self.send(json.dumps(market.status()).encode(),"application/json")
         if not self._pump_route("GET"):super().do_GET()
