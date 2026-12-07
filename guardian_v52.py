@@ -11,8 +11,8 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V16.5-DUAL-ENTRY-LAB'
-RISK=4.0
+REVISION='V16.5-STRUCTURE-RISK-LAB'
+LEGACY_RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Piyasa verisi bekleniyor","cutoff":0}
 BTC_SNAPSHOT={}
@@ -43,16 +43,36 @@ def regime(f):
     if not f:return 0
     d=f["d"]
     return d if d and d*(f["c"]-f["e"])>=0 and d*f["slope"]>=.15*f["A"] and abs(f["e"]-f["e50"])>=.35*f["A"] else 0
+def structural_stop(entry,d,A,qa,a,q):
+    if d not in (-1,1) or min(entry,A,qa)<=0:return None
+    # Only already closed bars; confirmed swing requires two bars on each side.
+    levels=[]
+    ix=3 if d>0 else 2
+    for rows in (a[-48:],q[-40:]):
+        for i in range(2,len(rows)-2):
+            p=rows[i][ix];near=rows[i-2:i]+rows[i+1:i+3]
+            if all(d*(x[ix]-p)>0 for x in near):levels.append(p)
+        # Established recent range extremes provide a structural fallback.
+        for n in (5,12,24):
+            if len(rows)>=n:
+                levels.append((min if d>0 else max)(b[ix] for b in rows[-n:]))
+    buffer=max(.20*A,.35*qa)
+    choices=[]
+    for level in levels:
+        distance=d*(entry-level)
+        # Never tighten a structural stop to a fixed dollar budget.
+        if distance<.55*A:continue
+        sl=level-d*buffer
+        risk=d*(entry-sl)
+        if sl>0 and risk/entry<=MAX_STOP_PCT:choices.append((risk,sl))
+    return min(choices)[1] if choices else None
+
 def stop_geometry(entry,d,A,qa,base_risk,a,q,engine):
     if d not in (-1,1) or min(entry,A,qa,base_risk)<=0:return None
+    sl=structural_stop(entry,d,A,qa,a,q)
+    if sl is None:return None
     tp1=entry+d*1.5*base_risk;tp2=entry+d*2.5*base_risk
-    structure=a[-5:] if engine=="Pullback" else q[-4:]
-    buffer=max(.20*A,.35*qa)
-    swing=min(b[3] for b in structure)-buffer if d>0 else max(b[2] for b in structure)+buffer
-    distance=max(base_risk*STOP_MULT,MIN_STOP_ATR*A,d*(entry-swing))
-    sl=entry-d*distance
-    if min(sl,tp1,tp2)<=0 or distance/entry>MAX_STOP_PCT:return None
-    if 2*base_risk/distance<MIN_GROSS_RR:return None
+    if min(sl,tp1,tp2)<=0 or 2*base_risk/abs(entry-sl)<MIN_GROSS_RR:return None
     return sl,tp1,tp2
 
 def clamp(x):return max(0.,min(1.,x))
@@ -226,9 +246,11 @@ def alternative_entry(s,f,q,ctx,quarter,bq,live,reasons=None):
     bf=1 if ema(bc,9)>ema(bc,21) else -1
     rel2=d*(change(cl,8)-change(bc,8));rel4=d*(change(cl,16)-change(bc,16))
     if bf!=d and (rel2<.4 or rel4<.65):return reject("Ayrışma")
-    entry=c;dist=1.75*A;base=1.1*A
-    sl=entry-d*dist;tp1=entry+d*1.65*A;tp2=entry+d*2.75*A
-    if dist/entry>MAX_STOP_PCT or not .003<=base/entry<=.045 or min(sl,tp1,tp2)<=0 or 2*base/dist<MIN_GROSS_RR:return reject("Risk")
+    entry=c;base=1.1*A
+    if not .003<=base/entry<=.045:return reject("Risk")
+    geometry=stop_geometry(entry,d,A,qa,base,f["a"],q,"EMA Pullback")
+    if geometry is None:return reject("Destek / direnç ve risk-getiri")
+    sl,tp1,tp2=geometry
     # Ranking only, not a calibrated win probability; no extra score cutoff on B.
     score=round(82+4*clamp(d*(c-cl[-9])/A)+4*clamp((last[5]/max(1e-12,mean([b[5] for b in q[-21:-1]]))-.85)/.8))
     rr=dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine="B / EMA Pullback",cutoff=f["a"][-1][0]+H,price=live,market_regime=ctx["direction"],entry_atr=A,entry_qa=qa,model="B")
@@ -249,10 +271,13 @@ def init():
         c.execute("CREATE TABLE IF NOT EXISTS metadata(s TEXT,t INTEGER,engine TEXT,regime TEXT,nom REAL,PRIMARY KEY(s,t))")
         c.execute("CREATE TABLE IF NOT EXISTS revisions(s TEXT,t INTEGER,revision TEXT NOT NULL,PRIMARY KEY(s,t))")
         c.execute("CREATE TABLE IF NOT EXISTS audit(s TEXT,t INTEGER,d INTEGER,tp1 REAL,tp2 REAL,last INTEGER,deadline INTEGER,one INTEGER DEFAULT 0,two INTEGER DEFAULT 0,done INTEGER DEFAULT 0,PRIMARY KEY(s,t))")
-def nominal(entry,sl,d=None):
+def estimated_loss(entry,sl,nom,d=None):
     if d is None:d=1 if sl<entry else -1
     loss=-d*(sl*(1-d*SLIP)-entry*(1+d*SLIP))/entry+FEE*(1+sl/entry)
-    return min(CAP,RISK/loss)
+    return max(0,nom*loss)
+def nominal(entry,sl,d=None):
+    # Paper position notional is constant; structural stop determines cash risk.
+    return CAP
 def add(r,eligible):
     with v4.LOCK,v4.db() as c:
         if c.execute("SELECT 1 FROM paper WHERE s=? AND status IN ('WAIT','OPEN')",(r["symbol"],)).fetchone():return False
@@ -270,9 +295,9 @@ def advance(s,rows):
     with v4.LOCK,v4.db() as c:
         for t,d,e,sl,tp1,tp2,status,last,hit,pnl in c.execute("SELECT t,d,entry,sl,tp1,tp2,status,last,hit,pnl FROM paper WHERE s=? AND status IN ('WAIT','OPEN')",(s,)).fetchall():
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
-            nom=saved[0] if saved else min(CAP,RISK*e/abs(e-sl))
+            nom=saved[0] if saved else min(CAP,LEGACY_RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB",REVISION) else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB","V16.5-DUAL-ENTRY-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -318,14 +343,14 @@ def performance():
         out["engines"]={}
         for engine,n,net,wins in c.execute("SELECT m.engine,count(*),sum(p.pnl),sum(p.pnl>0) FROM paper p JOIN metadata m ON m.s=p.s AND m.t=p.t WHERE p.status IN ('STOP','TP2','TIME') GROUP BY m.engine"):
             out["engines"][engine]=dict(n=n,net=round(net,2),wins=wins)
-    out.update(nominal=CAP,target_risk=RISK,stop_multiplier=STOP_MULT,regime=dict(REGIME))
+    out.update(nominal=CAP,target_risk=None,risk_mode="STRUCTURE",max_stop_pct=MAX_STOP_PCT,regime=dict(REGIME))
     return out
 def fixed():
     out=ORIGINAL_FIXED()
     with v4.db() as c:
         for r in out["active"]+out["recent"]:
             a=c.execute("SELECT engine,nom FROM metadata WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
-            if a:r.update(engine=a[0],nominal=a[1],effective_sl=r["entry"] if r["hit"] else r["sl"])
+            if a:r.update(engine=a[0],nominal=a[1],effective_sl=r["entry"] if r["hit"] else r["sl"],risk_usdt=round(estimated_loss(r["entry"],r["sl"],a[1]),2),risk_pct=round(100*abs(r["entry"]-r["sl"])/r["entry"],2))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
             r["revision"]=rev[0] if rev else "V5.2 eski"
             r["legacy"]=r["revision"]!=REVISION
@@ -481,11 +506,11 @@ ORIGINAL_PERF=v4.performance
 ORIGINAL_FIXED=v4.fixed_signals
 v4.performance=performance
 v4.fixed_signals=fixed
-v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.3.2 DISCOVERY LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · 4 USDT hedef risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)]").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
+v4.PAGE=v4.PAGE.replace("Guardian V4","Guardian V5.3.2 DISCOVERY LAB").replace("sonraki tam saatlik mumdan","sonraki tam 15 dakikalık mumdan").replace(" • Sabit sinyaller"," • ATR + piyasa yapısı stopu · destek / direnç stopu · değişken risk • Sabit sinyaller").replace("['SL',f(a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['Motor',a.engine||'—'],['Nominal',f(a.nominal)],['İlk SL riski',a.risk_usdt==null?'—':a.risk_usdt.toFixed(2)+' USDT'],['SL mesafesi',a.risk_pct==null?'—':a.risk_pct.toFixed(2)+'%']").replace("+' · WS '+d.ws","+' · '+(d.market.label||'Piyasa bekleniyor')").replace("Giriş, yön, puan, TP ve SL değişmez.","Giriş, yön, puan ve TP değişmez; TP1 sonrası etkin SL girişe taşınır.")
 v4.PAGE=v4.PAGE.replace(" · Detay '+d.covered+'/'+(d.selected||0)", " · İncelenen '+(d.attempted||0)+'/'+(d.selected||0)+' · Geçerli '+d.covered+' · Eksik '+(d.missing||0)+' · 15dk '+(d.detail||0)")
 v4.PAGE=v4.PAGE.replace("a.symbol+' · '+a.side","a.symbol+' · '+a.side+(a.legacy?' · ESKİ SÜRÜM':' · V5.3.2')").replace("render('active',d.fixed.active,fresh)","render('active',d.fixed.active.slice().sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh)")
 v4.PAGE=v4.PAGE.replace("render('active',d.fixed.active.slice()","el('scanmsg').textContent+=' · Süre '+(d.scan_seconds||0)+' sn'+(d.rejections?' · Eleme nedenleri: '+Object.entries(d.rejections).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(' | '):'');render('active',d.fixed.active.slice()")
-v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.2 DISCOVERY LAB Performans").replace("250 USDT nominal","250 USDT azami nominal · 4 USDT hedef risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
+v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.2 DISCOVERY LAB Performans").replace("250 USDT nominal","250 USDT yeni sanal işlem nominali · destek / direnç stopu · değişken risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
 # Branding only: strategy and revision history stay unchanged.
 v4.PAGE=v4.PAGE.replace("ÇETO Guardian V5.3.2 DISCOVERY LAB","TolgFutures V16.5").replace(" · V5.3.2'"," · V16.5'").replace("</style>",".dashboard{padding:14px;margin:12px 0;background:#172434;border:1px solid #32465b}.market-hero{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}.market-hero.up{background:#133b31;border-color:#73e2ba}.market-hero.down{background:#40252e;border-color:#ff8989}.market-hero.stale{background:#253449;border-color:#95a5ba}.market-name{display:block;font-size:25px;line-height:1.15;font-weight:850;margin:5px 0}.market-hero.up .market-name{color:#73e2ba}.market-hero.down .market-name{color:#ff8989}.market-hero.neutral .market-name{color:#f2ca80}.dash-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.dash-tile{background:#101722;padding:12px;border-radius:9px;min-width:0}.dash-tile b{display:block;font-size:23px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:4px 0}.dash-tile.wide{grid-column:1/-1}.dash-sub{font-size:12px;color:#abb8cd;line-height:1.45}.dash-positive{color:#73e2ba}.dash-negative{color:#ff8989}.dash-neutral{color:#e5edf7}.breadth{height:7px;background:#46566a;border-radius:7px;display:flex;overflow:hidden;margin-top:8px}.breadth span{display:block;height:100%}.breadth .up{background:#73e2ba}.breadth .down{background:#ff8989}.dash-foot{margin-top:10px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px}</style>",1).replace('<section><button id="scan">',"<section class=\"dashboard\"><div id=\"marketHero\" class=\"market-hero stale\"><small>GENEL PİYASA YÖNÜ</small><b class=\"market-name\" id=\"marketName\">Veri bekleniyor…</b><small id=\"marketBreadth\">BTC + altcoin katılımı</small><div class=\"breadth\"><span id=\"breadthUp\" class=\"up\"></span><span id=\"breadthDown\" class=\"down\"></span></div><div class=\"dash-sub\" id=\"marketTime\"></div></div><div class=\"dash-grid\"><div class=\"dash-tile wide\"><small>BTC / USDT · Binance Futures</small><b id=\"btcPrice\">—</b><span id=\"btcChange\">—</span><div class=\"dash-sub\" id=\"btcTime\">Fiyat bekleniyor</div></div><div class=\"dash-tile\"><small>Geçmiş başarı · Tümü</small><b id=\"allWin\">—</b><div class=\"dash-sub\" id=\"allCount\">Kapanan sanal işlemler</div></div><div class=\"dash-tile\"><small>Geçmiş net kâr · Tümü</small><b id=\"allNet\">—</b><div class=\"dash-sub\">Komisyon / kayma dahil</div></div><div class=\"dash-tile wide\"><small>Aktif algoritma · Ayrı performans</small><b id=\"currentWin\">—</b><div class=\"dash-sub\" id=\"currentCount\">Yeni sürüm sonuçları</div></div></div><div class=\"dash-foot\"><span id=\"dashStatus\">Bağlanıyor…</span><a href=\"/performance\">Detaylı performans →</a></div></section><section><button id=\"scan\">",1).replace("</script>","</script><script>let dashBusy=false;const dashMoney=n=>(n>0?'+':'')+Number(n).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT',dashPct=n=>n==null?'—':'%'+Number(n).toLocaleString('tr-TR',{maximumFractionDigits:2}),dashTime=t=>t?new Date(t).toLocaleTimeString('tr-TR'):'—';function dashColor(id,n){el(id).className=n>0?'dash-positive':n<0?'dash-negative':'dash-neutral'}async function refreshDashboard(){if(dashBusy)return;dashBusy=true;try{let response=await fetch('/api/dashboard',{cache:'no-store'});if(!response.ok)throw Error(response.status);let d=await response.json(),m=d.market||{},b=d.btc||{},a=d.alltime,c=d.current;let marketFresh=m.asof&&d.asof-m.cutoff<4500000&&d.asof>=m.cutoff;el('marketHero').className='market-hero '+(marketFresh?m.kind:'stale');el('marketName').textContent=marketFresh?(m.kind==='up'?'▲ ':m.kind==='down'?'▼ ':'◆ ')+(m.headline||m.label):(m.headline?'ESKİ · '+m.headline:'Veri bekleniyor…');el('marketBreadth').textContent=m.fast_up==null?'BTC + altcoin katılımı':'Hızlı LONG '+dashPct(m.fast_up*100)+' · SHORT '+dashPct(m.fast_down*100);el('breadthUp').style.width=(100*(m.fast_up||0))+'%';el('breadthDown').style.width=(100*(m.fast_down||0))+'%';el('marketTime').textContent=m.asof?'Son piyasa analizi: '+dashTime(m.asof):'';let priceAge=b.asof?d.asof-b.asof:Infinity;el('btcPrice').textContent=b.price==null?'—':Number(b.price).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT';el('btcChange').textContent=b.change==null?'—':(b.change>=0?'+':'')+Number(b.change).toFixed(2)+'% · 24s';dashColor('btcChange',b.change);el('btcTime').textContent=b.price==null?'Fiyat bekleniyor':(priceAge>=0&&priceAge<90000?'Güncel':'ESKİ FİYAT')+' · '+b.source+' · '+dashTime(b.asof);el('allWin').textContent=dashPct(a.win_rate);el('allCount').textContent=a.closed+' kapanan · '+a.wins+' kazanç / '+a.losses+' zarar';el('allNet').textContent=dashMoney(a.net);dashColor('allNet',a.net);el('currentWin').textContent=dashPct(c.win_rate);el('currentCount').textContent=c.closed+' kapanan · '+c.wins+' kazanç / '+c.losses+' zarar · '+dashMoney(c.net);el('dashStatus').textContent='Sanal işlem · '+dashTime(d.asof)}catch(e){el('dashStatus').textContent='Bağlantı hatası · veriler güncel olmayabilir';el('marketHero').className='market-hero stale';el('btcTime').textContent='Fiyat güncellenemedi'}finally{dashBusy=false}}refreshDashboard();setInterval(refreshDashboard,5000);</script>",1)
 v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian V5.3.2 DISCOVERY LAB Performans","TolgFutures V16.5 Performans")
@@ -504,7 +529,7 @@ def selftest():
         f=dict(A=1,a=[(0,100,101,99,100,1)])
         rr=alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4])
         assert rr and rr["d"]==side and rr["model"]=="B"
-        assert abs(abs(rr["sl"]-rr["entry"])-1.75)<1e-9
+        assert abs(rr["sl"]-structural_stop(rr["entry"],side,1,atr(test),f["a"],test))<1e-9
         assert alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4]*1.1) is None
     assert "setInterval(refresh,5000)</script><script>let dashBusy=false;" in v4.PAGE
     assert v4.PAGE.count("<script>")==v4.PAGE.count("</script>")==2
@@ -516,16 +541,17 @@ def selftest():
             t=H*100
             r=dict(symbol="TEST",d=1,entry=100,sl=95,tp1=106,tp2=110,score=90,engine="Pullback")
             assert add(r,t) and not add(r,t)
-            assert 0<nominal(100,95)<80
-            bars=[(0,100,100.5,99.5,100,1)]*5
+            assert nominal(100,95)==CAP
+            assert estimated_loss(100,95,CAP)>estimated_loss(100,98,CAP)>4
+            bars=[(0,100,100.6,99.4,100,1)]*5
             for d in (1,-1):
                 result=stop_geometry(100,d,1,.3,1.1,bars,bars,"Breakout")
-                assert result and abs(abs(100-result[0])-1.75)<1e-9
+                assert result and abs(abs(100-result[0])-.8)<1e-9
                 assert abs(result[1]-(100+d*1.65))<1e-9
                 assert abs(result[2]-(100+d*2.75))<1e-9
                 sl=result[0];n=nominal(100,sl,d)
                 loss=n*(-d*(sl*(1-d*SLIP)-100*(1+d*SLIP))/100+FEE*(1+sl/100))
-                assert loss<=RISK+1e-9
+                assert n==CAP and abs(loss-estimated_loss(100,sl,n,d))<1e-9
             wide=[(0,100,104,96,100,1)]*5
             assert stop_geometry(100,1,1,.3,1.1,wide,wide,"Pullback") is None
             assert stop_geometry(100,-1,1,.3,1.1,wide,wide,"Pullback") is None
@@ -566,7 +592,7 @@ def selftest():
     assert len(ordered)==519 and set(ordered)==sample
     parts=groups(ordered)
     assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
-    print("V16.5 DUAL ENTRY SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
+    print("V16.5 STRUCTURE RISK SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
