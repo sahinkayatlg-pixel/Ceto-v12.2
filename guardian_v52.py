@@ -11,7 +11,7 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V16.5-BALANCED-LAB'
+REVISION='V16.5-DUAL-ENTRY-LAB'
 RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Piyasa verisi bekleniyor","cutoff":0}
@@ -205,6 +205,44 @@ def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
     if best:return best
     stages=["Yön / ayrışma teyidi","15dk giriş teyidi","Geç giriş / EMA uzaklığı","Stop mesafesi","Stop / risk-getiri","Hedef için alan yok","Puan yetersiz","Giriş fiyatı kaçtı"]
     return reject(max(failed,key=lambda x:stages.index(x)) if failed else "Ön tarama: momentum yok")
+def alternative_entry(s,f,q,ctx,quarter,bq,live,reasons=None):
+    # B: the independently tested 15m EMA pullback / relative strength model.
+    def reject(reason):
+        if reasons is not None:
+            key="B: "+reason;reasons[key]=reasons.get(key,0)+1
+        return None
+    if not f or not ctx or len(q)<40 or not bq or len(bq)<40 or live<=0:return reject("Eksik veri")
+    q=q[-40:];bq=bq[-40:]
+    if any(rows[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(rows,rows[1:])) for rows in (q,bq)):return reject("Eksik veri")
+    A=f["A"];qa=atr(q)
+    if min(A,qa)<=0:return reject("ATR")
+    cl=[b[4] for b in q];bc=[b[4] for b in bq]
+    c=cl[-1];e9=ema(cl,9);e21=ema(cl,21);last=q[-1];prev=q[-2]
+    d=1 if e9>e21 else -1
+    if d*(c-cl[-9])<.2*qa or d*(c-e9)<0 or d*(c-e9)>1.25*qa or d*(c-prev[4])<=0 or d*(c-last[1])<=0:return reject("Momentum")
+    touch=min(b[3] for b in q[-3:]) if d>0 else max(b[2] for b in q[-3:])
+    if abs(touch-ema(cl[:-1],9))>.65*qa:return reject("Pullback")
+    def change(x,n):return 100*(x[-1]/x[-1-n]-1)
+    bf=1 if ema(bc,9)>ema(bc,21) else -1
+    rel2=d*(change(cl,8)-change(bc,8));rel4=d*(change(cl,16)-change(bc,16))
+    if bf!=d and (rel2<.4 or rel4<.65):return reject("Ayrışma")
+    entry=c;dist=1.75*A;base=1.1*A
+    sl=entry-d*dist;tp1=entry+d*1.65*A;tp2=entry+d*2.75*A
+    if dist/entry>MAX_STOP_PCT or not .003<=base/entry<=.045 or min(sl,tp1,tp2)<=0 or 2*base/dist<MIN_GROSS_RR:return reject("Risk")
+    # Ranking only, not a calibrated win probability; no extra score cutoff on B.
+    score=round(82+4*clamp(d*(c-cl[-9])/A)+4*clamp((last[5]/max(1e-12,mean([b[5] for b in q[-21:-1]]))-.85)/.8))
+    rr=dict(symbol=s,d=d,score=score,entry=entry,sl=sl,tp1=tp1,tp2=tp2,engine="B / EMA Pullback",cutoff=f["a"][-1][0]+H,price=live,market_regime=ctx["direction"],entry_atr=A,entry_qa=qa,model="B")
+    if not entry_fresh(rr,live):return reject("Giriş fiyatı kaçtı")
+    return rr
+
+def dual_candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
+    # Keep A unchanged. B is a fallback, never a second position in the same coin.
+    a=candidate(s,f,q,btc,live,cutoff,ctx,quarter,bq=bq)
+    if a:
+        a["engine"]="A / "+a["engine"];a["model"]="A"
+        return a
+    return alternative_entry(s,f,q,ctx,quarter,bq,live,reasons)
+
 def init():
     v4.init()
     with v4.db() as c:
@@ -234,7 +272,7 @@ def advance(s,rows):
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
             nom=saved[0] if saved else min(CAP,RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB",REVISION) else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -390,8 +428,6 @@ def collector():
                         f=fs[s]
                         if not f or s not in prices:
                             missing+=1;count("Eksik saatlik veri")
-                        elif not discovery(f,btc):
-                            covered+=1;count("Ön tarama: momentum yok")
                         else:
                             quarter=v4.now()//Q*Q
                             q=fetchbars(s,"15m",40,quarter);time.sleep(.15)
@@ -399,7 +435,7 @@ def collector():
                                 missing+=1;count("Eksik 15dk veri")
                             else:
                                 covered+=1;detail+=1
-                                r=candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
+                                r=dual_candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
                                 if r:candidates.append(r)
                         attempted+=1
                         v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
@@ -407,15 +443,13 @@ def collector():
                 fresh_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 with v4.LOCK:
                     v4.PRICES.clear();v4.PRICES.update(fresh_prices)
-                before=len(candidates)
-                candidates=[r for r in candidates if entry_fresh(r,fresh_prices.get(r["symbol"],0))]
-                if before>len(candidates):count("Son fiyat teyidi",before-len(candidates))
+                # Re-evaluate the newest closed candle before discarding a candidate as stale.
                 checked=[]
                 quarter=v4.now()//Q*Q
                 for old in sorted(candidates,key=lambda r:-r["score"])[:30]:
                     sym=old["symbol"]
                     q=fetchbars(sym,"15m",40,quarter)
-                    r=candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
+                    r=dual_candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
                     if r:checked.append(r)
                 final_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 candidates=[r for r in checked if entry_fresh(r,final_prices.get(r["symbol"],0))]
@@ -426,15 +460,16 @@ def collector():
                 if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; tekrar taranacak")
                 # No retroactive fills: earliest first complete quarter after scan.
                 eligible=(v4.now()//Q+1)*Q
-                new=0
+                new=0;models={"A":0,"B":0}
                 for r in sorted(candidates,key=lambda r:(-r["score"],r["symbol"])):
                     if new>=10:count("Sinyal kotası");continue
-                    if add(r,eligible):new+=1
+                    if add(r,eligible):
+                        new+=1;models[r["model"]]+=1
                     else:count("Aktif / mükerrer işlem")
                 last_hour=cutoff
-                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
+                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal (A: {models['A']} / B: {models['B']}) · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
                 v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
-                print(f"{REVISION} scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
+                print(f"{REVISION} scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} models={models} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
             with v4.db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
             v4.STATE.update(phase="ready",universe=len(universe),updated=v4.now(),error="",market=dict(REGIME),ws=0)
         except Exception as e:
@@ -463,6 +498,14 @@ def selftest():
     assert final_direction(ff,{},dict(direction=1),1,q,bq) is not None
     assert final_direction(ff,{},dict(direction=1),-1,q,bq) is None
     assert final_direction(ff,{},dict(direction=1),1,q,bq[:-1]) is None
+    for side in (1,-1):
+        # Gentle 15m trend, recent wick into EMA zone, confirmed directional candle.
+        test=synthetic(.06*side);last=list(test[-1]);last[1]=last[4]-.05*side;test[-1]=tuple(last)
+        f=dict(A=1,a=[(0,100,101,99,100,1)])
+        rr=alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4])
+        assert rr and rr["d"]==side and rr["model"]=="B"
+        assert abs(abs(rr["sl"]-rr["entry"])-1.75)<1e-9
+        assert alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4]*1.1) is None
     assert "setInterval(refresh,5000)</script><script>let dashBusy=false;" in v4.PAGE
     assert v4.PAGE.count("<script>")==v4.PAGE.count("</script>")==2
     import tempfile
@@ -523,7 +566,7 @@ def selftest():
     assert len(ordered)==519 and set(ordered)==sample
     parts=groups(ordered)
     assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
-    print("V5.3.2 LAB SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
+    print("V16.5 DUAL ENTRY SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
