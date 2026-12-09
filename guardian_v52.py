@@ -519,7 +519,7 @@ def variant_advance(s,rows,fives=()):
                 if ts>=t+72*H:pnl+=gain(close,.5 if hit else 1);status="TIME";break
             c.execute("UPDATE variant_paper SET status=?,last=?,hit=?,pnl=?,trail=?,mark=? WHERE model=? AND s=? AND t=?",(status,last,hit,pnl,trail,mark,m,s,t))
             if status=="STOP" and not hit:
-                c.execute("INSERT OR IGNORE INTO variant_audit(model,s,t,d,tp1,tp2,last,deadline) VALUES(?,?,?,?,?,?,?)",(m,s,t,d,p1,p2,last,last+24*H))
+                c.execute("INSERT OR IGNORE INTO variant_audit(model,s,t,d,tp1,tp2,last,deadline) VALUES(?,?,?,?,?,?,?,?)",(m,s,t,d,p1,p2,last,last+24*H))
         for m,t,d,p1,p2,last,deadline,one,two in c.execute("SELECT model,t,d,tp1,tp2,last,deadline,one,two FROM variant_audit WHERE s=? AND done=0",(s,)).fetchall():
             for ts,o,h,l,close,v in rows:
                 if ts<=last:continue
