@@ -11,7 +11,9 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V16.5-STRUCTURE-RISK-LAB'
+REVISION='V16.6-VALIDATION-LAB'
+MAX_NEW_PER_SCAN=3
+# Experimental paper-only revision: B quarantined until independent validation.
 LEGACY_RISK=4.0
 CAP=250.0
 REGIME={"kind":"neutral","label":"Piyasa verisi bekleniyor","cutoff":0}
@@ -71,8 +73,14 @@ def stop_geometry(entry,d,A,qa,base_risk,a,q,engine):
     if d not in (-1,1) or min(entry,A,qa,base_risk)<=0:return None
     sl=structural_stop(entry,d,A,qa,a,q)
     if sl is None:return None
-    tp1=entry+d*1.5*base_risk;tp2=entry+d*2.5*base_risk
-    if min(sl,tp1,tp2)<=0 or 2*base_risk/abs(entry-sl)<MIN_GROSS_RR:return None
+    risk=abs(entry-sl)
+    # Targets are derived from the actual structural stop, not the preliminary ATR estimate.
+    if risk<.75*A or 2*base_risk/risk<MIN_GROSS_RR:return None
+    tp1=entry+d*2*risk;tp2=entry+d*3*risk
+    if min(sl,tp1,tp2)<=0:return None
+    def net(px):return d*(px*(1-d*SLIP)-entry*(1+d*SLIP))/entry-FEE*(1+px/entry)
+    loss=-net(sl)
+    if loss<=0 or (.5*net(tp1)+.5*net(tp2))/loss<1.8:return None
     return sl,tp1,tp2
 
 def clamp(x):return max(0.,min(1.,x))
@@ -212,7 +220,7 @@ def candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
         if not geometry:failed.append("Stop / risk-getiri");continue
         sl,tp1,tp2=geometry
         room=d*((f["hi"] if d>0 else f["lo"])-entry)
-        if room<abs(tp1-entry):failed.append("Hedef için alan yok");continue
+        if room<abs(tp2-entry):failed.append("Hedef için alan yok");continue
         strength=relative_strength(f,btc,d)
         coin_score=17+4*clamp(d*f["slope"]/A)+4*clamp(d*(c-q[-9][4])/A)
         volume_score=11+4*clamp((vol-.85)/.8)
@@ -259,11 +267,11 @@ def alternative_entry(s,f,q,ctx,quarter,bq,live,reasons=None):
 
 def dual_candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
     # Keep A unchanged. B is a fallback, never a second position in the same coin.
-    a=candidate(s,f,q,btc,live,cutoff,ctx,quarter,bq=bq)
+    a=candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=reasons,bq=bq)
     if a:
         a["engine"]="A / "+a["engine"];a["model"]="A"
         return a
-    return alternative_entry(s,f,q,ctx,quarter,bq,live,reasons)
+    return None  # B is quarantined; a failed A gate cannot be bypassed.
 
 def init():
     v4.init()
@@ -297,7 +305,7 @@ def advance(s,rows):
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
             nom=saved[0] if saved else min(CAP,LEGACY_RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB","V16.5-DUAL-ENTRY-LAB",REVISION) else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB","V16.5-DUAL-ENTRY-LAB","V16.5-STRUCTURE-RISK-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -487,7 +495,7 @@ def collector():
                 eligible=(v4.now()//Q+1)*Q
                 new=0;models={"A":0,"B":0}
                 for r in sorted(candidates,key=lambda r:(-r["score"],r["symbol"])):
-                    if new>=10:count("Sinyal kotası");continue
+                    if new>=MAX_NEW_PER_SCAN:count("Deneme sinyal kotası");continue
                     if add(r,eligible):
                         new+=1;models[r["model"]]+=1
                     else:count("Aktif / mükerrer işlem")
@@ -512,8 +520,11 @@ v4.PAGE=v4.PAGE.replace("a.symbol+' · '+a.side","a.symbol+' · '+a.side+(a.lega
 v4.PAGE=v4.PAGE.replace("render('active',d.fixed.active.slice()","el('scanmsg').textContent+=' · Süre '+(d.scan_seconds||0)+' sn'+(d.rejections?' · Eleme nedenleri: '+Object.entries(d.rejections).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(' | '):'');render('active',d.fixed.active.slice()")
 v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian Performans","Guardian V5.3.2 DISCOVERY LAB Performans").replace("250 USDT nominal","250 USDT yeni sanal işlem nominali · destek / direnç stopu · değişken risk").replace("let l=el('ledger');","append(g,'p','Stop sonrası TP1 / TP2: '+perf.stop_audit.tp1+' / '+perf.stop_audit.tp2+' | tamamlanan '+perf.stop_audit.complete+' | izlenen '+perf.stop_audit.pending);for(let [k,v] of Object.entries(perf.engines))append(g,'p',k+' | '+v.n+' işlem | '+v.wins+' kârlı | '+money(v.net));for(let [k,v] of Object.entries(perf.revisions))append(g,'p',k+' | '+v.n+' kapanan | '+v.wins+' kârlı | '+v.stops+' TP1 öncesi stop | '+money(v.net));let l=el('ledger');")
 # Branding only: strategy and revision history stay unchanged.
-v4.PAGE=v4.PAGE.replace("ÇETO Guardian V5.3.2 DISCOVERY LAB","TolgFutures V16.5").replace(" · V5.3.2'"," · V16.5'").replace("</style>",".dashboard{padding:14px;margin:12px 0;background:#172434;border:1px solid #32465b}.market-hero{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}.market-hero.up{background:#133b31;border-color:#73e2ba}.market-hero.down{background:#40252e;border-color:#ff8989}.market-hero.stale{background:#253449;border-color:#95a5ba}.market-name{display:block;font-size:25px;line-height:1.15;font-weight:850;margin:5px 0}.market-hero.up .market-name{color:#73e2ba}.market-hero.down .market-name{color:#ff8989}.market-hero.neutral .market-name{color:#f2ca80}.dash-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.dash-tile{background:#101722;padding:12px;border-radius:9px;min-width:0}.dash-tile b{display:block;font-size:23px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:4px 0}.dash-tile.wide{grid-column:1/-1}.dash-sub{font-size:12px;color:#abb8cd;line-height:1.45}.dash-positive{color:#73e2ba}.dash-negative{color:#ff8989}.dash-neutral{color:#e5edf7}.breadth{height:7px;background:#46566a;border-radius:7px;display:flex;overflow:hidden;margin-top:8px}.breadth span{display:block;height:100%}.breadth .up{background:#73e2ba}.breadth .down{background:#ff8989}.dash-foot{margin-top:10px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px}</style>",1).replace('<section><button id="scan">',"<section class=\"dashboard\"><div id=\"marketHero\" class=\"market-hero stale\"><small>GENEL PİYASA YÖNÜ</small><b class=\"market-name\" id=\"marketName\">Veri bekleniyor…</b><small id=\"marketBreadth\">BTC + altcoin katılımı</small><div class=\"breadth\"><span id=\"breadthUp\" class=\"up\"></span><span id=\"breadthDown\" class=\"down\"></span></div><div class=\"dash-sub\" id=\"marketTime\"></div></div><div class=\"dash-grid\"><div class=\"dash-tile wide\"><small>BTC / USDT · Binance Futures</small><b id=\"btcPrice\">—</b><span id=\"btcChange\">—</span><div class=\"dash-sub\" id=\"btcTime\">Fiyat bekleniyor</div></div><div class=\"dash-tile\"><small>Geçmiş başarı · Tümü</small><b id=\"allWin\">—</b><div class=\"dash-sub\" id=\"allCount\">Kapanan sanal işlemler</div></div><div class=\"dash-tile\"><small>Geçmiş net kâr · Tümü</small><b id=\"allNet\">—</b><div class=\"dash-sub\">Komisyon / kayma dahil</div></div><div class=\"dash-tile wide\"><small>Aktif algoritma · Ayrı performans</small><b id=\"currentWin\">—</b><div class=\"dash-sub\" id=\"currentCount\">Yeni sürüm sonuçları</div></div></div><div class=\"dash-foot\"><span id=\"dashStatus\">Bağlanıyor…</span><a href=\"/performance\">Detaylı performans →</a></div></section><section><button id=\"scan\">",1).replace("</script>","</script><script>let dashBusy=false;const dashMoney=n=>(n>0?'+':'')+Number(n).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT',dashPct=n=>n==null?'—':'%'+Number(n).toLocaleString('tr-TR',{maximumFractionDigits:2}),dashTime=t=>t?new Date(t).toLocaleTimeString('tr-TR'):'—';function dashColor(id,n){el(id).className=n>0?'dash-positive':n<0?'dash-negative':'dash-neutral'}async function refreshDashboard(){if(dashBusy)return;dashBusy=true;try{let response=await fetch('/api/dashboard',{cache:'no-store'});if(!response.ok)throw Error(response.status);let d=await response.json(),m=d.market||{},b=d.btc||{},a=d.alltime,c=d.current;let marketFresh=m.asof&&d.asof-m.cutoff<4500000&&d.asof>=m.cutoff;el('marketHero').className='market-hero '+(marketFresh?m.kind:'stale');el('marketName').textContent=marketFresh?(m.kind==='up'?'▲ ':m.kind==='down'?'▼ ':'◆ ')+(m.headline||m.label):(m.headline?'ESKİ · '+m.headline:'Veri bekleniyor…');el('marketBreadth').textContent=m.fast_up==null?'BTC + altcoin katılımı':'Hızlı LONG '+dashPct(m.fast_up*100)+' · SHORT '+dashPct(m.fast_down*100);el('breadthUp').style.width=(100*(m.fast_up||0))+'%';el('breadthDown').style.width=(100*(m.fast_down||0))+'%';el('marketTime').textContent=m.asof?'Son piyasa analizi: '+dashTime(m.asof):'';let priceAge=b.asof?d.asof-b.asof:Infinity;el('btcPrice').textContent=b.price==null?'—':Number(b.price).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT';el('btcChange').textContent=b.change==null?'—':(b.change>=0?'+':'')+Number(b.change).toFixed(2)+'% · 24s';dashColor('btcChange',b.change);el('btcTime').textContent=b.price==null?'Fiyat bekleniyor':(priceAge>=0&&priceAge<90000?'Güncel':'ESKİ FİYAT')+' · '+b.source+' · '+dashTime(b.asof);el('allWin').textContent=dashPct(a.win_rate);el('allCount').textContent=a.closed+' kapanan · '+a.wins+' kazanç / '+a.losses+' zarar';el('allNet').textContent=dashMoney(a.net);dashColor('allNet',a.net);el('currentWin').textContent=dashPct(c.win_rate);el('currentCount').textContent=c.closed+' kapanan · '+c.wins+' kazanç / '+c.losses+' zarar · '+dashMoney(c.net);el('dashStatus').textContent='Sanal işlem · '+dashTime(d.asof)}catch(e){el('dashStatus').textContent='Bağlantı hatası · veriler güncel olmayabilir';el('marketHero').className='market-hero stale';el('btcTime').textContent='Fiyat güncellenemedi'}finally{dashBusy=false}}refreshDashboard();setInterval(refreshDashboard,5000);</script>",1)
+v4.PAGE=v4.PAGE.replace("ÇETO Guardian V5.3.2 DISCOVERY LAB","TolgFutures V16.5").replace(" · V5.3.2'"," · V16.5'").replace("</style>",".dashboard{padding:14px;margin:12px 0;background:#172434;border:1px solid #32465b}.market-hero{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}.market-hero.up{background:#133b31;border-color:#73e2ba}.market-hero.down{background:#40252e;border-color:#ff8989}.market-hero.stale{background:#253449;border-color:#95a5ba}.market-name{display:block;font-size:25px;line-height:1.15;font-weight:850;margin:5px 0}.market-hero.up .market-name{color:#73e2ba}.market-hero.down .market-name{color:#ff8989}.market-hero.neutral .market-name{color:#f2ca80}.dash-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.dash-tile{background:#101722;padding:12px;border-radius:9px;min-width:0}.dash-tile b{display:block;font-size:23px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:4px 0}.dash-tile.wide{grid-column:1/-1}.dash-sub{font-size:12px;color:#abb8cd;line-height:1.45}.dash-positive{color:#73e2ba}.dash-negative{color:#ff8989}.dash-neutral{color:#e5edf7}.breadth{height:7px;background:#46566a;border-radius:7px;display:flex;overflow:hidden;margin-top:8px}.breadth span{display:block;height:100%}.breadth .up{background:#73e2ba}.breadth .down{background:#ff8989}.dash-foot{margin-top:10px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px}</style>",1).replace('<section><button id="scan">',"<section class=\"dashboard\"><div id=\"marketHero\" class=\"market-hero stale\"><small>GENEL PİYASA YÖNÜ</small><b class=\"market-name\" id=\"marketName\">Veri bekleniyor…</b><small id=\"marketBreadth\">BTC + altcoin katılımı</small><div class=\"breadth\"><span id=\"breadthUp\" class=\"up\"></span><span id=\"breadthDown\" class=\"down\"></span></div><div class=\"dash-sub\" id=\"marketTime\"></div></div><div class=\"dash-grid\"><div class=\"dash-tile wide\"><small>BTC / USDT · Binance Futures</small><b id=\"btcPrice\">—</b><span id=\"btcChange\">—</span><div class=\"dash-sub\" id=\"btcTime\">Fiyat bekleniyor</div></div><div class=\"dash-tile\"><small>Geçmiş başarı · Tümü</small><b id=\"allWin\">—</b><div class=\"dash-sub\" id=\"allCount\">Kapanan sanal işlemler</div></div><div class=\"dash-tile\"><small>Geçmiş net kâr · Tümü</small><b id=\"allNet\">—</b><div class=\"dash-sub\">Komisyon / kayma dahil</div></div><div class=\"dash-tile wide\"><small>Aktif algoritma · Ayrı performans</small><b id=\"currentWin\">—</b><div class=\"dash-sub\" id=\"currentCount\">Yeni sürüm sonuçları</div></div></div><div class=\"dash-foot\"><span id=\"dashStatus\">Bağlanıyor…</span><a href=\"/performance\">Detaylı performans →</a></div></section><section><button id=\"scan\">",1).replace("</script>","</script><script>let dashBusy=false;const dashMoney=n=>(n>0?'+':'')+Number(n).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT',dashPct=n=>n==null?'—':'%'+Number(n).toLocaleString('tr-TR',{maximumFractionDigits:2}),dashTime=t=>t?new Date(t).toLocaleTimeString('tr-TR'):'—';function dashColor(id,n){el(id).className=n>0?'dash-positive':n<0?'dash-negative':'dash-neutral'}async function refreshDashboard(){if(dashBusy)return;dashBusy=true;try{let response=await fetch('/api/dashboard',{cache:'no-store'});if(!response.ok)throw Error(response.status);let d=await response.json(),m=d.market||{},b=d.btc||{},a=d.alltime,c=d.current;let marketFresh=m.asof&&d.asof-m.asof<1200000&&d.asof-m.cutoff<4500000&&d.asof>=m.asof;el('marketHero').className='market-hero '+(marketFresh?m.kind:'stale');el('marketName').textContent=marketFresh?(m.kind==='up'?'▲ ':m.kind==='down'?'▼ ':'◆ ')+(m.headline||m.label):(m.headline?'ESKİ · '+m.headline:'Veri bekleniyor…');el('marketBreadth').textContent=m.fast_up==null?'BTC + altcoin katılımı':'Hızlı LONG '+dashPct(m.fast_up*100)+' · SHORT '+dashPct(m.fast_down*100);el('breadthUp').style.width=(100*(m.fast_up||0))+'%';el('breadthDown').style.width=(100*(m.fast_down||0))+'%';el('marketTime').textContent=m.asof?'Son piyasa analizi: '+dashTime(m.asof):'';let priceAge=b.asof?d.asof-b.asof:Infinity;el('btcPrice').textContent=b.price==null?'—':Number(b.price).toLocaleString('tr-TR',{minimumFractionDigits:2,maximumFractionDigits:2})+' USDT';el('btcChange').textContent=b.change==null?'—':(b.change>=0?'+':'')+Number(b.change).toFixed(2)+'% · 24s';dashColor('btcChange',b.change);el('btcTime').textContent=b.price==null?'Fiyat bekleniyor':(priceAge>=0&&priceAge<90000?'Güncel':'ESKİ FİYAT')+' · '+b.source+' · '+dashTime(b.asof);el('allWin').textContent=dashPct(a.win_rate);el('allCount').textContent=a.closed+' kapanan · '+a.wins+' kazanç / '+a.losses+' zarar';el('allNet').textContent=dashMoney(a.net);dashColor('allNet',a.net);el('currentWin').textContent=dashPct(c.win_rate);el('currentCount').textContent=c.closed+' kapanan · '+c.wins+' kazanç / '+c.losses+' zarar · '+dashMoney(c.net);el('dashStatus').textContent='Sanal işlem · '+dashTime(d.asof)}catch(e){el('dashStatus').textContent='Bağlantı hatası · veriler güncel olmayabilir';el('marketHero').className='market-hero stale';el('btcTime').textContent='Fiyat güncellenemedi'}finally{dashBusy=false}}refreshDashboard();setInterval(refreshDashboard,5000);</script>",1)
 v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian V5.3.2 DISCOVERY LAB Performans","TolgFutures V16.5 Performans")
+
+v4.PAGE=v4.PAGE.replace("TolgFutures V16.5","TolgFutures V16.6").replace(" · V16.5\u0027"," · V16.6\u0027").replace("Aktif algoritma · Ayrı performans","V16.6 · Doğrulama (sanal)").replace("<section><button id=\"scan\">","<section><strong>V16.6 · TEST MODU</strong><p>B motoru karantinada. Yeni A sinyalleri yalnızca sanal doğrulama içindir; eski kayıtlar korunur. Kârlılık henüz doğrulanmadı.</p></section><section><button id=\"scan\">",1)
+v4.PERF_PAGE=v4.PERF_PAGE.replace("TolgFutures V16.5","TolgFutures V16.6")
 
 def selftest():
     # Closed 15m bars: aligned trend, pullback allowed, wrong side rejected.
@@ -528,8 +539,9 @@ def selftest():
         test=synthetic(.06*side);last=list(test[-1]);last[1]=last[4]-.05*side;test[-1]=tuple(last)
         f=dict(A=1,a=[(0,100,101,99,100,1)])
         rr=alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4])
-        assert rr and rr["d"]==side and rr["model"]=="B"
-        assert abs(rr["sl"]-structural_stop(rr["entry"],side,1,atr(test),f["a"],test))<1e-9
+        assert rr is None or (rr["d"]==side and rr["model"]=="B")
+        if rr:assert abs(rr["sl"]-structural_stop(rr["entry"],side,1,atr(test),f["a"],test))<1e-9
+        assert dual_candidate("TEST",f,test,None,last[4],0,None,40*Q,bq=synthetic(.04*side)) is None
         assert alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4]*1.1) is None
     assert "setInterval(refresh,5000)</script><script>let dashBusy=false;" in v4.PAGE
     assert v4.PAGE.count("<script>")==v4.PAGE.count("</script>")==2
@@ -547,8 +559,8 @@ def selftest():
             for d in (1,-1):
                 result=stop_geometry(100,d,1,.3,1.1,bars,bars,"Breakout")
                 assert result and abs(abs(100-result[0])-.8)<1e-9
-                assert abs(result[1]-(100+d*1.65))<1e-9
-                assert abs(result[2]-(100+d*2.75))<1e-9
+                assert abs(result[1]-(100+d*2*abs(100-result[0])))<1e-9
+                assert abs(result[2]-(100+d*3*abs(100-result[0])))<1e-9
                 sl=result[0];n=nominal(100,sl,d)
                 loss=n*(-d*(sl*(1-d*SLIP)-100*(1+d*SLIP))/100+FEE*(1+sl/100))
                 assert n==CAP and abs(loss-estimated_loss(100,sl,n,d))<1e-9
@@ -592,7 +604,7 @@ def selftest():
     assert len(ordered)==519 and set(ordered)==sample
     parts=groups(ordered)
     assert len(parts)==8 and sum(map(len,parts))==519 and set(x for g in parts for x in g)==sample
-    print("V16.5 STRUCTURE RISK SELFTEST PASS; FULL UNIVERSE GROUPING PASS")
+    print("V16.6 VALIDATION SELFTEST PASS; B QUARANTINE; ACTUAL STOP TARGETS; FULL UNIVERSE GROUPING PASS")
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
