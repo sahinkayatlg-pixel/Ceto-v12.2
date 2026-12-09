@@ -639,12 +639,118 @@ class CombinedHandler(v4.Handler):
         if not self._pump_route("HEAD"):super().do_HEAD()
     def do_POST(self):
         if not self._pump_route("POST"):super().do_POST()
+
+def replay_saved_signals():
+    """Read-only cached-candle replay of the previous revision's closed signal cohort."""
+    import sqlite3, collections, bisect
+    try:
+        prior="V16.5-STRUCTURE-RISK-LAB"
+        with sqlite3.connect("file:"+os.path.abspath(v4.DB)+"?mode=ro",uri=True,timeout=20) as db:
+            old=db.execute("SELECT p.s,p.t,p.d,p.entry,p.sl,p.tp1,p.tp2,p.status,p.pnl FROM paper p JOIN revisions r ON r.s=p.s AND r.t=p.t WHERE r.revision=? AND p.status IN ('STOP','TP2','TIME') ORDER BY p.t,p.s",(prior,)).fetchall()
+            if not old:
+                print("V166_REPLAY "+json.dumps(dict(error="no previous closed cohort")),flush=True);return
+            min_h=(min(x[1] for x in old)-Q)//H*H-240*H
+            hmap=collections.defaultdict(dict)
+            for sym,t,o,h,l,c,v in db.execute("SELECT s,t,o,h,l,c,v FROM bars WHERE t>=?",(min_h,)):
+                hmap[sym][t]=(t,o,h,l,c,v)
+        cache=os.path.join(os.environ.get("CETO_MARKET_DIR","data"),"market.sqlite")
+        def convert(raw):
+            b=json.loads(raw);return (int(b[0]),float(b[1]),float(b[2]),float(b[3]),float(b[4]),float(b[7]))
+        with sqlite3.connect("file:"+os.path.abspath(cache)+"?mode=ro",uri=True,timeout=20) as db:
+            for sym,t,raw in db.execute("SELECT s,t,row FROM candles WHERE i='1h' AND t>=?",(min_h,)):
+                hmap[sym][t]=convert(raw)
+            # Use only cached, actually closed candles; do not fetch or alter production state.
+            hlist={sym:sorted(rows.values()) for sym,rows in hmap.items()}
+            del hmap
+            hours={}
+            qs={}
+            min_q=min(x[1] for x in old)-41*Q
+            end_q=v4.now()//Q*Q
+            def qdata(sym):
+                if sym not in qs:
+                    qs[sym]=[convert(raw) for raw, in db.execute("SELECT row FROM candles WHERE s=? AND i='15m' AND t>=? AND t<? ORDER BY t",(sym,min_q,end_q))]
+                return qs[sym]
+            def context(cut):
+                if cut not in hours:
+                    ff={}
+                    for sym,rows in hlist.items():
+                        i=bisect.bisect_left(rows,(cut,))
+                        f=features(rows[max(0,i-240):i],cut)
+                        if f:ff[sym]=f
+                    btc=ff.get("BTCUSDT")
+                    # Coverage is against symbols with cached hourly bars, not a reconstructed historical listing.
+                    ctx=market_context(btc,[f for sym,f in ff.items() if sym!="BTCUSDT"],max(1,len(hlist)-1))
+                    hours[cut]=(ff,btc,ctx)
+                return hours[cut]
+            def sim(r,t,rows):
+                d,e,sl,p1,p2=(r[k] for k in ("d","entry","sl","tp1","tp2"))
+                hit=False;opened=False;pnl=0.;expected=t
+                def gain(px,share):return CAP*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
+                for ts,o,h,l,c,v in rows:
+                    if ts<t:continue
+                    if ts!=expected:return "GAP",None
+                    expected+=Q;entered=False
+                    if not opened:
+                        if ts>=t+H:return "EXPIRED",0.
+                        touched=l<=e<=h
+                        if d*(o-p2)>=0 or (not touched and d*((h if d>0 else l)-p2)>=0):return "MISSED",0.
+                        if d*(o-sl)<=0 or (not touched and d*((l if d>0 else h)-sl)<=0):return "INVALID_SL",0.
+                        if not touched:continue
+                        opened=True;entered=True
+                    eff=e if hit else sl
+                    if (l<=eff if d>0 else h>=eff):
+                        return "STOP",pnl+gain(min(o,eff) if d>0 else max(o,eff),.5 if hit else 1)
+                    if not hit and not entered and (h>=p1 if d>0 else l<=p1):
+                        pnl+=gain(p1,.5);hit=True
+                    if hit and (h>=p2 if d>0 else l<=p2):return "TP2",pnl+gain(p2,.5)
+                    if ts>=t+72*H:return "TIME",pnl+gain(c,.5 if hit else 1)
+                return "OPEN_OR_INCOMPLETE",None
+            def stats(pnls):
+                w=sum(x>0 for x in pnls);l=sum(x<0 for x in pnls)
+                pos=sum(x for x in pnls if x>0);neg=-sum(x for x in pnls if x<0)
+                return dict(n=len(pnls),wins=w,losses=l,win_rate=round(100*w/len(pnls),2) if pnls else None,net=round(sum(pnls),2),pf=round(pos/neg,3) if neg else None)
+            rejects=collections.Counter();outcomes=collections.Counter();old_eval=[];old_selected=[];new_closed=[];old_paired=[];new_evaluable=[];old_evaluable=[];by_side=collections.defaultdict(list);accepted=0;eligible_batches=collections.defaultdict(list)
+            for sym,t,d,e,sl,p1,p2,status,pnl in old:
+                quarter=t-Q;cut=quarter//H*H
+                ff,btc,ctx=context(cut)
+                if not ctx or sym not in ff:rejects["missing_hourly_or_breadth"]+=1;continue
+                qrows=qdata(sym);brows=qdata("BTCUSDT")
+                def prior40(rows):
+                    i=bisect.bisect_left(rows,(quarter,));return rows[max(0,i-40):i]
+                q=prior40(qrows);bq=prior40(brows)
+                if any(len(z)!=40 or z[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(z,z[1:])) for z in (q,bq)):
+                    rejects["missing_15m_input"]+=1;continue
+                old_eval.append(pnl)
+                # Historical ticker at exact decision second was not recorded; use last closed 15m close.
+                reason={}
+                r=dual_candidate(sym,ff[sym],q,btc,q[-1][4],cut,ctx,quarter,reason,bq=bq)
+                if not r:
+                    rejects["gate_rejected"]+=1;new_evaluable.append(0.);old_evaluable.append(pnl);continue
+                if r["d"]!=d:
+                    rejects["direction_changed"]+=1;new_evaluable.append(0.);old_evaluable.append(pnl);continue
+                eligible_batches[t].append((r,pnl,qrows))
+            for t,batch in sorted(eligible_batches.items()):
+                for i,(r,pnl,qrows) in enumerate(sorted(batch,key=lambda z:(-z[0]["score"],z[0]["symbol"]))):
+                    if i>=MAX_NEW_PER_SCAN:
+                        rejects["quota"]+=1;new_evaluable.append(0.);old_evaluable.append(pnl);continue
+                    accepted+=1;old_selected.append(pnl)
+                    status,new=sim(r,t,qrows);outcomes[status]+=1
+                    if new is None:continue
+                    new_evaluable.append(new);old_evaluable.append(pnl)
+                    if status in ("STOP","TP2","TIME"):
+                        new_closed.append(new);old_paired.append(pnl);by_side["LONG" if r["d"]>0 else "SHORT"].append(new)
+            print("V166_REPLAY "+json.dumps(dict(cohort=prior,from_ms=min(x[1] for x in old),to_ms=max(x[1] for x in old),old_all=stats([x[-1] for x in old]),old_input_covered=stats(old_eval),old_same_accepted=stats(old_selected),accepted=accepted,new_closed=stats(new_closed),old_paired_closed=stats(old_paired),old_comparable_net=round(sum(old_evaluable),2),new_comparable_net=round(sum(new_evaluable),2),comparable_n=len(old_evaluable),rejections=dict(rejects),outcomes=dict(outcomes),sides={k:stats(v) for k,v in by_side.items()},method="cached closed candles; last closed 15m close proxy; old closed signals only; reconstructed breadth; no funding; quota applied to old cohort"),ensure_ascii=False),flush=True)
+    except Exception as exc:
+        print("V166_REPLAY "+json.dumps(dict(error=str(exc))),flush=True)
+
+
 if __name__=="__main__":
     if "--self-test" in sys.argv:
         selftest();pump.selftest();market.selftest()
         assert v4.route("/pump/api/scan?x=1")=="/pump/api/scan"
     else:
         init();pump.init();market.install(v4)
+        threading.Thread(target=replay_saved_signals,daemon=True).start()
         threading.Thread(target=collector,daemon=True).start()
         threading.Thread(target=pump.worker,daemon=True).start()
         v4.ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),CombinedHandler).serve_forever()
