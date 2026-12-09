@@ -513,6 +513,10 @@ def collector():
             manual=v4.SCAN_REQUESTED;v4.SCAN_REQUESTED=False;v4.SCAN_EVENT.clear()
         try:
             now=v4.now();cutoff=now//H*H;qc=now//Q*Q
+            scan=manual or last_hour!=cutoff
+            if scan:
+                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="running",message="F · Piyasa verileri hazırlanıyor",new=0)
+                print(f"{REVISION} SCAN START manual={manual} cutoff={cutoff}",flush=True)
             if not universe or universe_hour!=cutoff:
                 ex=v4.get("/fapi/v1/exchangeInfo")
                 universe={x["symbol"] for x in ex["symbols"] if x["status"]=="TRADING" and x["quoteAsset"]=="USDT" and x["contractType"]=="PERPETUAL" and x.get("underlyingType")=="COIN"}
@@ -522,13 +526,6 @@ def collector():
             prices={x["symbol"]:float(x["lastPrice"]) for x in tick}
             with v4.LOCK:
                 v4.PRICES.clear();v4.PRICES.update(prices)
-            with v4.db() as c:
-                track=c.execute("SELECT s,min(last) FROM (SELECT s,last FROM paper WHERE status IN ('WAIT','OPEN') UNION ALL SELECT s,last FROM audit WHERE done=0) GROUP BY s").fetchall()
-            for s,last in track:
-                if s in universe and last+Q<qc:
-                    rows=fetchbars(s,"15m",min(1500,(qc-last)//Q+7),qc,last-7*Q)
-                    advance(s,rows);time.sleep(.15)
-            scan=manual or last_hour!=cutoff
             if scan:
                 with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="running",message="V16.7 F adayları taranıyor…",new=0)
                 def load(s):
@@ -540,14 +537,16 @@ def collector():
                 symbols=scan_universe(universe,tick)
                 candidates=[];covered=0;attempted=0;missing=0;detail=0;reasons={};started=time.monotonic()
                 def count(reason,n=1):reasons[reason]=reasons.get(reason,0)+n
-                v4.STATE.update(universe=len(universe),covered=0,selected=len(symbols),attempted=0,missing=0,detail=0,rejections={},scan_seconds=0,market=dict(REGIME))
+                v4.STATE.update(phase="scanning",universe=len(universe),covered=0,selected=len(symbols),attempted=0,missing=0,detail=0,rejections={},scan_seconds=0,hourly_done=0,market=dict(REGIME))
                 if not btc:raise RuntimeError("BTC geçmişi eksik; sinyal üretilmedi")
                 fs={}
                 for i,s in enumerate(symbols,1):
                     if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; yeni kapanışta yeniden taranacak")
                     fs[s]=btc if s=="BTCUSDT" else load(s)
-                    if i%10==0:
-                        with v4.SCAN_LOCK:v4.SCAN_STATUS.update(message=f"Piyasa yönü · {i}/{len(symbols)}")
+                    v4.STATE.update(hourly_done=i,scan_seconds=round(time.monotonic()-started,1))
+                    if i==1 or i%10==0 or i==len(symbols):
+                        with v4.SCAN_LOCK:v4.SCAN_STATUS.update(message=f"1/2 · Saatlik piyasa yönü {i}/{len(symbols)}")
+                    if i%100==0:print(f"{REVISION} hourly {i}/{len(symbols)}",flush=True)
                 ctx=market_context(btc,[f for s,f in fs.items() if s!="BTCUSDT"],max(1,len(symbols)-1))
                 if ctx is None:raise RuntimeError("Piyasa genişliği için veri yetersiz; sinyal yok")
                 md=ctx["direction"]
@@ -577,7 +576,8 @@ def collector():
                                 if r:candidates.append(r)
                         attempted+=1
                         v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
-                        with v4.SCAN_LOCK:v4.SCAN_STATUS.update(message=f"Grup {g}/8 · {attempted}/{len(symbols)} incelendi · {missing} eksik veri")
+                        with v4.SCAN_LOCK:v4.SCAN_STATUS.update(message=f"2/2 · Grup {g}/8 · {attempted}/{len(symbols)} incelendi · {missing} eksik veri")
+                        if attempted%100==0:print(f"{REVISION} detail {attempted}/{len(symbols)}",flush=True)
                 fresh_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 with v4.LOCK:
                     v4.PRICES.clear();v4.PRICES.update(fresh_prices)
@@ -609,13 +609,30 @@ def collector():
                 with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal (F: {models['F']}) · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
                 v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
                 print(f"{REVISION} scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} models={models} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
+            # Backlog cannot block the scan: service current F positions first, then bounded legacy batches.
+            qc=v4.now()//Q*Q
+            with v4.db() as c:
+                live_track=c.execute("SELECT p.s,min(p.last) FROM paper p JOIN f_state f ON f.s=p.s AND f.t=p.t WHERE p.status IN ('WAIT','OPEN') AND p.last+?<? GROUP BY p.s ORDER BY min(p.last)",(Q,qc)).fetchall()
+                legacy=c.execute("SELECT p.s,min(p.last) FROM paper p LEFT JOIN f_state f ON f.s=p.s AND f.t=p.t WHERE f.s IS NULL AND p.status IN ('WAIT','OPEN') AND p.last+?<? GROUP BY p.s ORDER BY min(p.last) LIMIT 8",(Q,qc)).fetchall()
+                audit_track=c.execute("SELECT s,min(last) FROM audit WHERE done=0 AND last+?<? GROUP BY s ORDER BY min(last) LIMIT 4",(Q,qc)).fetchall()
+            track={}
+            for sym,last in live_track+legacy+audit_track:track[sym]=min(track.get(sym,last),last)
+            for sym,last in track.items():
+                if v4.SCAN_EVENT.is_set():break
+                if sym not in universe:continue
+                try:
+                    rows=fetchbars(sym,"15m",min(1500,(qc-last)//Q+7),qc,last-7*Q)
+                    advance(sym,rows)
+                except Exception as exc:
+                    print(f"{REVISION} tracking {sym}: {exc}",flush=True)
+                    if v4.COOLDOWN>time.time():break
             with v4.db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
             v4.STATE.update(phase="ready",universe=len(universe),updated=v4.now(),error="",market=dict(REGIME),ws=0)
         except Exception as e:
             v4.STATE.update(phase="degraded",error=str(e))
             with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="error",message=str(e))
-            print("V5.2 LAB collector:",e,flush=True)
-        v4.SCAN_EVENT.wait(90)
+            print(f"{REVISION} collector:",e,flush=True)
+        v4.SCAN_EVENT.wait(15)
 ORIGINAL_PERF=v4.performance
 ORIGINAL_FIXED=v4.fixed_signals
 v4.performance=performance
