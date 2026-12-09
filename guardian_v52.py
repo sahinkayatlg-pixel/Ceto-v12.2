@@ -372,6 +372,21 @@ def variant_fresh(r,price):
     limit=.9 if r["model"]=="F2" else 1.1
     return -.15*qa<=d*(price-e)<=limit*qa and abs(price-e)/e<=.0075 and d*(r["tp1"]-price)>.6*qa
 
+def recent_retest(q,d,qa,e9,e21):
+    # Completed impulse within the last three bars, followed by a controlled retest.
+    # No entry on a lone adverse candle, a broken EMA21, or an extended move.
+    if len(q)<24 or qa<=0:return False
+    c=q[-1][4]
+    if not 0<d*(c-e9)<=1.15*qa or d*(c-e21)<=0:return False
+    if d*(c-q[-5][4])<.20*qa:return False
+    if d*(c-q[-2][4])<-.35*qa:return False
+    base=max(1e-12,mean([b[5] for b in q[-24:-3]]))
+    impulses=[b for b in q[-3:] if b[2]>b[3] and .10*qa<=d*(b[4]-b[1])<=1.5*qa and d*(b[4]-b[1])/(b[2]-b[3])>=.25 and b[5]>=.95*base]
+    if not impulses:return False
+    # Require an actual touch of the EMA9 zone without breaking EMA21 by more than noise.
+    touch=min(b[3] for b in q[-3:]) if d>0 else max(b[2] for b in q[-3:])
+    return abs(touch-e9)<=.85*qa and d*(touch-e21)>=-.40*qa
+
 def variant_candidate(model,s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
     def reject(reason):
         if reasons is not None:
@@ -392,20 +407,27 @@ def variant_candidate(model,s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=No
     def pct(a,n):return 100*(a[-1]/a[-1-n]-1)
     vol=last[5]/max(1e-12,mean([x[5] for x in q[-21:-1]]))
     span=last[2]-last[3];body=d*(c-last[1])
-    if span<=0 or body<.08*qa or body/span<.18 or body>1.5*qa:return reject("Mum teyidi")
-    if d*(c-e9)<=0 or d*(c-e9)>1.25*qa or (last[2]-c if d>0 else c-last[3])/span>.5:return reject("Gecikmiş giriş")
+    direct=span>0 and .08*qa<=body<=1.5*qa and body/span>=.18 and (last[2]-c if d>0 else c-last[3])/span<=.5
+    retest=recent_retest(q,d,qa,e9,e21)
+    if not direct and not retest:return reject("Mum / 3 mum retest teyidi")
+    if not 0<d*(c-e9)<=1.25*qa:return reject("Gecikmiş giriş")
+    if retest:vol=max(vol,mean([x[5] for x in q[-3:]])/max(1e-12,mean([x[5] for x in q[-23:-3]])))
     if ctx["direction"]==-d or f["fast"] not in (d,0):return reject("Piyasa yönü")
     own8=d*pct(cl,8);own16=d*pct(cl,16)
     rs8=d*(pct(cl,8)-pct(bc,8));rs16=d*(pct(cl,16)-pct(bc,16))
     if model=="F2":
-        if d*(ema(bc,9)-ema(bc,21))<0 or min(own8,rs8)<.2 or min(own16,rs16)<.35 or vol<.9:return reject("Göreceli güç / hacim")
+        aligned=ctx["direction"]==d and f["d"]==d
+        strength=(min(own8,rs8)>=.2 and min(own16,rs16)>=.35) or (aligned and own8>=.35 and own16>=.60 and rs8>=-.35 and rs16>=-.60)
+        if d*(ema(bc,9)-ema(bc,21))<0 or not strength or vol<.9:return reject("Göreceli güç / hacim")
         z=entry_setup(q,d,A)
-        if not z:return reject("Retest / pullback")
-        entry=z[1]
+        if not z and not retest:return reject("Retest / pullback")
+        entry=z[1] if z else e9
     else:
         # Earlier recovery of short-term momentum; still require relative strength and volume.
-        if own8<.12 or rs8<.18 or own16<0 or rs16<.15 or vol<1.05:return reject("Erken momentum / hacim")
-        if d*(c-cl[-2])<.12*qa or d*(c-cl[-5])<.25*qa:return reject("İvme")
+        aligned=ctx["direction"]==d and f["fast"]==d
+        strength=(own8>=.12 and rs8>=.18 and own16>=0 and rs16>=.15) or (aligned and own8>=.30 and own16>=.45 and rs8>=-.25 and rs16>=-.45)
+        if not strength or vol<( .95 if retest else 1.05):return reject("Erken momentum / hacim")
+        if not retest and (d*(c-cl[-2])<.12*qa or d*(c-cl[-5])<.25*qa):return reject("İvme")
         touch=min(x[3] for x in q[-4:]) if d>0 else max(x[2] for x in q[-4:])
         if abs(touch-e9)>.95*qa:return reject("EMA teması")
         entry=e9
@@ -422,7 +444,7 @@ def variant_candidate(model,s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=No
     base=56 if model=="F2" else 50
     score=round(min(100,base+min(16,vol*6)+min(16,max(0,rs8*8))+min(8,max(0,rs16*4))+4*(ctx["direction"]==d)+4*(f["d"]==d)))
     if score<(68 if model=="F2" else 65):return reject("Puan")
-    r=dict(symbol=s,d=d,entry=entry,sl=sl,tp1=tp1,tp2=tp2,score=score,entry_qa=qa,model=model,engine=model+(" / Dengeli" if model=="F2" else " / Erken"),market_regime=ctx["direction"],price=live,soft_stop=soft,anti_revision=ANTI_REV)
+    r=dict(symbol=s,d=d,entry=entry,sl=sl,tp1=tp1,tp2=tp2,score=score,entry_qa=qa,model=model,engine=model+(" / Dengeli" if model=="F2" else " / Erken"),market_regime=ctx["direction"],price=live,soft_stop=soft,anti_revision=ANTI_REV,setup="3 mum retest" if retest else "Tek mum teyidi")
     return r if variant_fresh(r,c) and variant_fresh(r,live) else reject("Giriş fiyatı")
 
 def variant_init(c):
@@ -731,7 +753,7 @@ def collector():
             with v4.LOCK:
                 v4.PRICES.clear();v4.PRICES.update(prices)
             if scan:
-                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="running",message="V16.7 F adayları taranıyor…",new=0)
+                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="running",message="V16.8.1 Anti-Wick adayları taranıyor…",new=0)
                 def load(s):
                     a=v4.history(s)
                     if len(a)<205 or a[-1][0]!=cutoff-H or any(y[0]-x[0]!=H for x,y in zip(a,a[1:])):
@@ -813,7 +835,7 @@ def collector():
                 last_hour=cutoff
                 with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal (F1: {models['F1']} / F2: {models['F2']} / F3: {models['F3']}) · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
                 v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
-                print(f"{REVISION} scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} models={models} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
+                print(f"{ANTI_REV} entry-v2 scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} models={models} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
             # Backlog cannot block the scan: service current F positions first, then bounded legacy batches.
             qc=v4.now()//Q*Q
             with v4.db() as c:
@@ -875,7 +897,16 @@ v4.PAGE=v4.PAGE.replace("V16.7 F · Sabit aktif sinyaller","F1 / F2 / F3 · Sabi
 CURRENT_PERF_PAGE=CURRENT_PERF_PAGE.replace("V16.7 F · Performans","F1 / F2 / F3 · Performans").replace('<div class="grid" id="metrics"></div>','<div class="grid" id="metrics"></div><h2>Motorlara göre bağımsız portföyler</h2><div id="variantMetrics"></div>').replace("el('status').textContent='Sadece V16.7 F", "let vg=el('variantMetrics');vg.replaceChildren();for(let [m,p] of Object.entries(d.variants||{})){let a=document.createElement('p');a.textContent=m+' · Toplam '+pct(p.return_pct)+' · Başarı '+pct(p.win_rate)+' · '+p.closed+' kapanan · '+p.active+' aktif';vg.append(a)}el('status').textContent='Eşit ağırlıklı birleşik sonuç; bağımsız sanal portföyler")
 v4.PAGE=v4.PAGE.replace("V16.7 F","V16.8 Anti-Wick").replace("F1 katı, F2 dengeli, F3 erken. Her model ayrı sanal portföy ve puan kullanır. Model başına 4 pozisyon, %0,5 başlangıç riski, 1x. F2/F3 henüz doğrulanmadı.","F1 kontrol · F2 dinamik iğne tamponu · F3 5dk kapanış + sert stop. Model başına 4 pozisyon, %0,5 modellenen başlangıç riski, 1x. Eski sonuçlar korunur; kârlılık doğrulanmadı.").replace("['SL (etkin)',f(a.effective_sl??a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['5dk teyit SL',a.soft_stop!=null&&!a.hit?f(a.soft_stop):'—']").replace("F2 · Dengeli","F2 · Dinamik iğne").replace("F3 · Erken","F3 · 5dk teyit")
 CURRENT_PERF_PAGE=CURRENT_PERF_PAGE.replace("V16.7 F","V16.8 Anti-Wick").replace("Yeni sürümün bağımsız sanal portföyü","F1/F2/F3 birikimli sanal portföyler (eski + yeni)").replace("vg.append(a)","vg.append(a);let z=p.stop_audit||{},b=document.createElement('small');b.textContent='V16.8 kapanan: '+(p.anti_closed||0)+' · TP1 öncesi stop sonrası 24s: '+(z.complete||0)+' tamamlanan / '+(z.total||0)+' toplam · TP1 '+(z.tp1||0)+' ('+pct(z.tp1_pct)+') · TP2 '+(z.tp2||0)+' · Şimdiye kadar TP1 gören '+(z.observed_tp1||0);vg.append(b)")
+v4.PAGE=v4.PAGE.replace("V16.8 Anti-Wick","V16.8.1 Anti-Wick").replace("F2 dinamik iğne tamponu","F2 3 mum retest + dinamik iğne tamponu").replace("F3 5dk kapanış + sert stop","F3 erken retest + 5dk kapanış + sert stop")
+CURRENT_PERF_PAGE=CURRENT_PERF_PAGE.replace("V16.8 Anti-Wick","V16.8.1 Anti-Wick")
 def selftest():
+    sample=[(i*Q,99.9,100.2,99.7,100,100) for i in range(40)]
+    sample[-5:]=[(35*Q,99.9,100.1,99.7,100,100),(36*Q,100,100.6,99.9,100.5,110),(37*Q,100.5,101.1,100.4,101,130),(38*Q,101,101.2,100.5,100.9,100),(39*Q,100.9,101,100.5,100.8,100)]
+    assert recent_retest(sample,1,1,100.4,100.)
+    assert not recent_retest(sample,1,1,99.,98.)
+    assert not recent_retest(sample,-1,1,100.4,100.)
+    mirror=[(t,200-o,200-l,200-h,200-c,v) for t,o,h,l,c,v in sample]
+    assert recent_retest(mirror,-1,1,99.6,100.)
     assert stop_fill(1,100,101,97,100,96,98) is None
     assert stop_fill(-1,100,103,99,100,104,102) is None
     assert stop_fill(1,100,101,97,97.5,96,98)==97.5
