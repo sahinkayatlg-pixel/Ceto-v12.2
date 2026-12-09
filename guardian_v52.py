@@ -349,6 +349,22 @@ def f_portfolio(c):
 
 
 VARIANTS=("F1","F2","F3")
+ANTI_REV="V16.8-ANTI-WICK"
+FIVE=Q//3
+def wick_stop(entry,d,sl,A,qa,hourly,quarter,model):
+    # Quantile of adverse wick lengths, in price units, from closed bars only.
+    def q85(rows):
+        vals=sorted(max(0,min(b[1],b[4])-b[3] if d>0 else b[2]-max(b[1],b[4])) for b in rows)
+        return vals[math.ceil(.85*len(vals))-1] if vals else 0.
+    raw=max(.20*A,.50*qa,q85(quarter[-40:]),.65*q85(hourly[-48:]))
+    if model=="F3":raw*=.75
+    extra=min(raw,.5*abs(entry-sl))
+    return sl-d*extra
+def stop_fill(d,o,h,l,close,hard,soft=None):
+    # Hard stop takes precedence in ambiguous bars; soft stop exits at close.
+    if d*((l if d>0 else h)-hard)<=0:return min(o,hard) if d>0 else max(o,hard)
+    if soft is not None and d*(close-soft)<=0:return close
+    return None
 def variant_fresh(r,price):
     if r["model"]=="F1":return entry_fresh(r,price)
     if price<=0:return False
@@ -367,7 +383,7 @@ def variant_candidate(model,s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=No
     if model=="F1":
         r=f_candidate(s,f,q,btc,live,cutoff,ctx,quarter,bq=bq)
         if not r:return reject("Katı filtre")
-        r.update(model=model,engine=model+" / Katı")
+        r.update(model=model,engine=model+" / Katı",anti_revision=ANTI_REV)
         return r
     cl=[x[4] for x in q];bc=[x[4] for x in bq]
     c=cl[-1];A=f["A"];qa=atr(q)
@@ -396,20 +412,26 @@ def variant_candidate(model,s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=No
     if d*(c-f["e"])>1.5*A:return reject("Saatlik uzaklık")
     sl=structural_stop(entry,d,A,qa,f["a"],q)
     if sl is None:return reject("Yapısal stop")
+    soft=sl if model=="F3" else None
+    sl=wick_stop(entry,d,sl,A,qa,f["a"],q,model)
     risk=abs(entry-sl)
-    if not .006<=risk/entry<=.04 or risk<.75*A:return reject("Stop mesafesi")
+    if sl<=0 or not .006<=risk/entry<=MAX_STOP_PCT or risk<.75*A:return reject("Stop mesafesi")
     tp1=entry+d*1.5*risk;tp2=entry+d*6*risk
     if min(tp1,tp2)<=0:return reject("Hedef")
     # Transparent separate heuristic scores, not probabilities.
     base=56 if model=="F2" else 50
     score=round(min(100,base+min(16,vol*6)+min(16,max(0,rs8*8))+min(8,max(0,rs16*4))+4*(ctx["direction"]==d)+4*(f["d"]==d)))
     if score<(68 if model=="F2" else 65):return reject("Puan")
-    r=dict(symbol=s,d=d,entry=entry,sl=sl,tp1=tp1,tp2=tp2,score=score,entry_qa=qa,model=model,engine=model+(" / Dengeli" if model=="F2" else " / Erken"),market_regime=ctx["direction"],price=live)
+    r=dict(symbol=s,d=d,entry=entry,sl=sl,tp1=tp1,tp2=tp2,score=score,entry_qa=qa,model=model,engine=model+(" / Dengeli" if model=="F2" else " / Erken"),market_regime=ctx["direction"],price=live,soft_stop=soft,anti_revision=ANTI_REV)
     return r if variant_fresh(r,c) and variant_fresh(r,live) else reject("Giriş fiyatı")
 
 def variant_init(c):
     c.execute("""CREATE TABLE IF NOT EXISTS variant_paper(model TEXT,s TEXT,t INTEGER,d INTEGER,entry REAL,sl REAL,tp1 REAL,tp2 REAL,score INTEGER,qa REAL,nom REAL,status TEXT,last INTEGER,hit INTEGER DEFAULT 0,pnl REAL DEFAULT 0,trail REAL,mark REAL,PRIMARY KEY(model,s,t))""")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS variant_active ON variant_paper(model,s) WHERE status IN ('WAIT','OPEN')")
+    c.execute("CREATE TABLE IF NOT EXISTS variant_policy(model TEXT,s TEXT,t INTEGER,revision TEXT,soft REAL,PRIMARY KEY(model,s,t))")
+    c.execute("CREATE TABLE IF NOT EXISTS variant_audit(model TEXT,s TEXT,t INTEGER,d INTEGER,tp1 REAL,tp2 REAL,last INTEGER,deadline INTEGER,one INTEGER DEFAULT 0,two INTEGER DEFAULT 0,done INTEGER DEFAULT 0,PRIMARY KEY(model,s,t))")
+    c.execute("""INSERT OR IGNORE INTO variant_audit(model,s,t,d,tp1,tp2,last,deadline)
+        SELECT model,s,t,d,tp1,tp2,last,last+? FROM variant_paper WHERE status='STOP' AND hit=0 AND last>=?""",(24*H,v4.now()-72*H))
 
 def variant_port(c,model):
     rows=c.execute("SELECT status,pnl,d,entry,nom,mark,hit FROM variant_paper WHERE model=?",(model,)).fetchall()
@@ -431,31 +453,59 @@ def variant_add(r,t):
         nom=min(p["cash"],.25*p["equity"],RISK_F*p["equity"]/max(.0001,estimated_loss(r["entry"],r["sl"],1,r["d"])))
         if nom<=0:return False
         cur=c.execute("INSERT OR IGNORE INTO variant_paper(model,s,t,d,entry,sl,tp1,tp2,score,qa,nom,status,last,trail,mark) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(m,r["symbol"],t,r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],r["entry_qa"],nom,"WAIT",t-Q,r["sl"],r["entry"]))
+        if cur.rowcount and r.get("anti_revision"):
+            c.execute("INSERT INTO variant_policy VALUES(?,?,?,?,?)",(m,r["symbol"],t,r["anti_revision"],r.get("soft_stop")))
         return bool(cur.rowcount)
 
-def variant_advance(s,rows):
+def variant_advance(s,rows,fives=()):
     history={x[0]:x for x in rows}
+    fine={x[0]:x for x in fives}
     with v4.LOCK,v4.db() as c:
         for m,t,d,e,sl,p1,p2,qa,nom,status,last,hit,pnl,trail,mark in c.execute("SELECT model,t,d,entry,sl,tp1,tp2,qa,nom,status,last,hit,pnl,trail,mark FROM variant_paper WHERE s=? AND status IN ('WAIT','OPEN')",(s,)).fetchall():
+            policy=c.execute("SELECT revision,soft FROM variant_policy WHERE model=? AND s=? AND t=?",(m,s,t)).fetchone()
+            soft=policy[1] if policy else None
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
             for ts,o,h,l,close,v in rows:
                 if ts<=last:continue
                 if ts!=last+Q:break
+                sub=[fine.get(ts+j*FIVE) for j in range(3)] if soft is not None else [(ts,o,h,l,close,v)]
+                if not all(sub):break # no synthetic five-minute closes
                 last=ts;entered=False
-                if status=="WAIT":
-                    if ts>=t+H:status="EXPIRED";break
-                    touched=l<=e<=h
-                    if d*(o-p2)>=0 or (not touched and d*((h if d>0 else l)-p2)>=0):status="MISSED";break
-                    if d*(o-sl)<=0 or (not touched and d*((l if d>0 else h)-sl)<=0):status="INVALID_SL";break
-                    if not touched:continue
-                    status="OPEN";entered=True
-                mark=close
-                if l<=trail if d>0 else h>=trail:
-                    pnl+=gain(min(o,trail) if d>0 else max(o,trail),.5 if hit else 1);status="STOP";break
-                if not hit and not entered and (h>=p1 if d>0 else l<=p1):
-                    pnl+=gain(p1,.5);hit=1;trail=e
-                if hit and (h>=p2 if d>0 else l<=p2):
-                    pnl+=gain(p2,.5);status="TP2";break
+                if soft is not None:
+                    for st,so,sh,low,sc,sv in sub:
+                        just_entered=False
+                        if status=="WAIT":
+                            if st>=t+H:status="EXPIRED";break
+                            touched=low<=e<=sh
+                            if d*(so-p2)>=0 or (not touched and d*((sh if d>0 else low)-p2)>=0):status="MISSED";break
+                            if d*(so-sl)<=0 or (not touched and d*((low if d>0 else sh)-sl)<=0):status="INVALID_SL";break
+                            if not touched:continue
+                            status="OPEN";entered=True;just_entered=True
+                        mark=sc
+                        px=stop_fill(d,so,sh,low,sc,trail,None if hit else soft)
+                        if px is not None:
+                            pnl+=gain(px,.5 if hit else 1);status="STOP";break
+                        if not hit and not just_entered and d*((sh if d>0 else low)-p1)>=0:
+                            pnl+=gain(p1,.5);hit=1;trail=e
+                        if hit and d*((sh if d>0 else low)-p2)>=0:
+                            pnl+=gain(p2,.5);status="TP2";break
+                    if status not in ("WAIT","OPEN"):break
+                    if status=="WAIT":continue
+                else:
+                    if status=="WAIT":
+                        if ts>=t+H:status="EXPIRED";break
+                        touched=l<=e<=h
+                        if d*(o-p2)>=0 or (not touched and d*((h if d>0 else l)-p2)>=0):status="MISSED";break
+                        if d*(o-sl)<=0 or (not touched and d*((l if d>0 else h)-sl)<=0):status="INVALID_SL";break
+                        if not touched:continue
+                        status="OPEN";entered=True
+                    mark=close
+                    if l<=trail if d>0 else h>=trail:
+                        pnl+=gain(min(o,trail) if d>0 else max(o,trail),.5 if hit else 1);status="STOP";break
+                    if not hit and not entered and (h>=p1 if d>0 else l<=p1):
+                        pnl+=gain(p1,.5);hit=1;trail=e
+                    if hit and (h>=p2 if d>0 else l<=p2):
+                        pnl+=gain(p2,.5);status="TP2";break
                 if not entered:
                     last8=[history.get(ts-j*Q) for j in range(7,-1,-1)]
                     if not hit and ts>=t+4*Q and all(last8) and d*(close-ema([x[4] for x in last8],5))<-.3*qa and d*(close-e)<0:
@@ -468,12 +518,22 @@ def variant_advance(s,rows):
                             if d*(close-proposed)>0 and d*(proposed-trail)>0:trail=proposed
                 if ts>=t+72*H:pnl+=gain(close,.5 if hit else 1);status="TIME";break
             c.execute("UPDATE variant_paper SET status=?,last=?,hit=?,pnl=?,trail=?,mark=? WHERE model=? AND s=? AND t=?",(status,last,hit,pnl,trail,mark,m,s,t))
+            if status=="STOP" and not hit:
+                c.execute("INSERT OR IGNORE INTO variant_audit(model,s,t,d,tp1,tp2,last,deadline) VALUES(?,?,?,?,?,?,?)",(m,s,t,d,p1,p2,last,last+24*H))
+        for m,t,d,p1,p2,last,deadline,one,two in c.execute("SELECT model,t,d,tp1,tp2,last,deadline,one,two FROM variant_audit WHERE s=? AND done=0",(s,)).fetchall():
+            for ts,o,h,l,close,v in rows:
+                if ts<=last:continue
+                if ts!=last+Q or ts>deadline:break
+                last=ts;best=h if d>0 else l
+                one=int(one or d*(best-p1)>=0);two=int(two or d*(best-p2)>=0)
+            c.execute("UPDATE variant_audit SET last=?,one=?,two=?,done=? WHERE model=? AND s=? AND t=?",(last,one,two,int(last>=deadline),m,s,t))
 
 def variant_fixed(c):
     def convert(x):
         m,s,t,d,e,sl,p1,p2,score,nom,status,hit,pnl,trail=x
         price=v4.PRICES.get(s)
-        return dict(id=m+":"+s+":"+str(t),symbol=s,side="LONG" if d>0 else "SHORT",eligible_at=t,entry=e,sl=sl,effective_sl=trail,tp1=p1,tp2=p2,score=score,nominal=nom,status=status,hit=bool(hit),pnl=pnl,price=price,distance_pct=abs(price-e)/e*100 if price else None,risk_usdt=estimated_loss(e,sl,nom,d),risk_pct=100*abs(e-sl)/e,engine=m,model=m,revision=REVISION,legacy=False)
+        policy=c.execute("SELECT revision,soft FROM variant_policy WHERE model=? AND s=? AND t=?",(m,s,t)).fetchone()
+        return dict(soft_stop=policy[1] if policy else None,id=m+":"+s+":"+str(t),symbol=s,side="LONG" if d>0 else "SHORT",eligible_at=t,entry=e,sl=sl,effective_sl=trail,tp1=p1,tp2=p2,score=score,nominal=nom,status=status,hit=bool(hit),pnl=pnl,price=price,distance_pct=abs(price-e)/e*100 if price else None,risk_usdt=estimated_loss(e,sl,nom,d),risk_pct=100*abs(e-sl)/e,engine=m,model=m,revision=policy[0] if policy else REVISION,legacy=False)
     cols="model,s,t,d,entry,sl,tp1,tp2,score,nom,status,hit,pnl,trail"
     out={"active":[],"recent":[]}
     for m in VARIANTS:
@@ -642,6 +702,10 @@ def dashboard():
         current=summary(c.execute(sql+" AND r.revision=?",(REVISION,)).fetchone())
         current.update(f_portfolio(c))
         variants={m:variant_port(c,m) for m in VARIANTS}
+        for m,p in variants.items():
+            n,complete,one,two,pone,ptwo=c.execute("SELECT count(*),coalesce(sum(done),0),coalesce(sum(one*done),0),coalesce(sum(two*done),0),coalesce(sum(one),0),coalesce(sum(two),0) FROM variant_audit WHERE model=?",(m,)).fetchone()
+            p["stop_audit"]=dict(total=n,complete=complete,tp1=one,tp2=two,observed_tp1=pone,observed_tp2=ptwo,tp1_pct=100*one/complete if complete else None)
+            p["anti_closed"]=c.execute("SELECT count(*) FROM variant_paper v JOIN variant_policy p USING(model,s,t) WHERE v.model=? AND v.status IN ('STOP','TP2','TIME')",(m,)).fetchone()[0]
         current=dict(closed=sum(v["closed"] for v in variants.values()),wins=sum(v["wins"] for v in variants.values()),losses=sum(v["losses"] for v in variants.values()),active=sum(v["active"] for v in variants.values()),return_pct=mean([v["return_pct"] for v in variants.values()]),realized_pct=mean([v["realized_pct"] for v in variants.values()]))
         current["win_rate"]=100*current["wins"]/current["closed"] if current["closed"] else None
     return dict(btc=btc,market=dict(REGIME),alltime=alltime,current=current,variants=variants,asof=v4.now())
@@ -757,14 +821,20 @@ def collector():
                 legacy=c.execute("SELECT p.s,min(p.last) FROM paper p LEFT JOIN f_state f ON f.s=p.s AND f.t=p.t WHERE f.s IS NULL AND p.status IN ('WAIT','OPEN') AND p.last+?<? GROUP BY p.s ORDER BY min(p.last) LIMIT 8",(Q,qc)).fetchall()
                 audit_track=c.execute("SELECT s,min(last) FROM audit WHERE done=0 AND last+?<? GROUP BY s ORDER BY min(last) LIMIT 4",(Q,qc)).fetchall()
                 variant_track=c.execute("SELECT s,min(last) FROM variant_paper WHERE status IN ('WAIT','OPEN') AND last+?<? GROUP BY s ORDER BY min(last)",(Q,qc)).fetchall()
+                anti_track=c.execute("SELECT s,min(last) FROM variant_audit WHERE done=0 AND last+?<? GROUP BY s ORDER BY min(last) LIMIT 8",(Q,qc)).fetchall()
+                fine_track=dict(c.execute("SELECT v.s,min(v.last) FROM variant_paper v JOIN variant_policy p USING(model,s,t) WHERE p.soft IS NOT NULL AND v.status IN ('WAIT','OPEN') GROUP BY v.s").fetchall())
             track={}
-            for sym,last in variant_track+live_track+legacy+audit_track:track[sym]=min(track.get(sym,last),last)
+            for sym,last in variant_track+live_track+legacy+audit_track+anti_track:track[sym]=min(track.get(sym,last),last)
             for sym,last in track.items():
                 if v4.SCAN_EVENT.is_set():break
                 if sym not in universe:continue
                 try:
                     rows=fetchbars(sym,"15m",min(1500,(qc-last)//Q+7),qc,last-7*Q)
-                    variant_advance(sym,rows);advance(sym,rows)
+                    fine=[]
+                    if sym in fine_track and fine_track[sym]+Q<qc:
+                        start=fine_track[sym]+Q;end=min(qc,start+500*Q)
+                        fine=fetchbars(sym,"5m",(end-start)//FIVE,end,start)
+                    variant_advance(sym,rows,fine);advance(sym,rows)
                 except Exception as exc:
                     print(f"{REVISION} tracking {sym}: {exc}",flush=True)
                     if v4.COOLDOWN>time.time():break
@@ -803,7 +873,18 @@ CURRENT_PERF_PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta 
 # Distinct fixed signal sections and independent paper portfolio tiles.
 v4.PAGE=v4.PAGE.replace("V16.7 F · Sabit aktif sinyaller","F1 / F2 / F3 · Sabit aktif sinyaller").replace('<div id="active"></div>','<h3>F1 · Katı</h3><div id="activeF1"></div><h3>F2 · Dengeli</h3><div id="activeF2"></div><h3>F3 · Erken</h3><div id="activeF3"></div><div id="active" hidden></div>').replace("render('active',d.fixed.active.filter(a=>!a.legacy).sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh)","render('active',d.fixed.active.filter(a=>!a.legacy).sort((a,b)=>Number(a.legacy)-Number(b.legacy)||b.score-a.score),fresh);for(let m of ['F1','F2','F3'])render('active'+m,d.fixed.active.filter(a=>a.model===m).sort((a,b)=>b.score-a.score),fresh)").replace("V16.7 F · Başarı","Üç model · Birleşik başarı").replace("V16.7 F · Toplam portföy getirisi","Üç bağımsız portföy · Eşit ağırlıklı getiri").replace("V16.7 F · Kapanan işlemler","Üç model · Kapanan işlemler").replace("Yalnız F motoru yeni sanal sinyal üretir. 1x, en fazla 4 pozisyon, başlangıç riski %0,5. Eski kayıtlar korunur. Kârlılık doğrulanmadı.","F1 katı, F2 dengeli, F3 erken. Her model ayrı sanal portföy ve puan kullanır. Model başına 4 pozisyon, %0,5 başlangıç riski, 1x. F2/F3 henüz doğrulanmadı.").replace("V16.7 F · Son kapanan / sona eren sinyaller","F1 / F2 / F3 · Son kapanan sinyaller")
 CURRENT_PERF_PAGE=CURRENT_PERF_PAGE.replace("V16.7 F · Performans","F1 / F2 / F3 · Performans").replace('<div class="grid" id="metrics"></div>','<div class="grid" id="metrics"></div><h2>Motorlara göre bağımsız portföyler</h2><div id="variantMetrics"></div>').replace("el('status').textContent='Sadece V16.7 F", "let vg=el('variantMetrics');vg.replaceChildren();for(let [m,p] of Object.entries(d.variants||{})){let a=document.createElement('p');a.textContent=m+' · Toplam '+pct(p.return_pct)+' · Başarı '+pct(p.win_rate)+' · '+p.closed+' kapanan · '+p.active+' aktif';vg.append(a)}el('status').textContent='Eşit ağırlıklı birleşik sonuç; bağımsız sanal portföyler")
+v4.PAGE=v4.PAGE.replace("V16.7 F","V16.8 Anti-Wick").replace("F1 katı, F2 dengeli, F3 erken. Her model ayrı sanal portföy ve puan kullanır. Model başına 4 pozisyon, %0,5 başlangıç riski, 1x. F2/F3 henüz doğrulanmadı.","F1 kontrol · F2 dinamik iğne tamponu · F3 5dk kapanış + sert stop. Model başına 4 pozisyon, %0,5 modellenen başlangıç riski, 1x. Eski sonuçlar korunur; kârlılık doğrulanmadı.").replace("['SL (etkin)',f(a.effective_sl??a.sl)]","['SL (etkin)',f(a.effective_sl??a.sl)],['5dk teyit SL',a.soft_stop!=null&&!a.hit?f(a.soft_stop):'—']").replace("F2 · Dengeli","F2 · Dinamik iğne").replace("F3 · Erken","F3 · 5dk teyit")
+CURRENT_PERF_PAGE=CURRENT_PERF_PAGE.replace("V16.7 F","V16.8 Anti-Wick").replace("Yeni sürümün bağımsız sanal portföyü","F1/F2/F3 birikimli sanal portföyler (eski + yeni)").replace("vg.append(a)","vg.append(a);let z=p.stop_audit||{},b=document.createElement('small');b.textContent='V16.8 kapanan: '+(p.anti_closed||0)+' · TP1 öncesi stop sonrası 24s: '+(z.complete||0)+' tamamlanan / '+(z.total||0)+' toplam · TP1 '+(z.tp1||0)+' ('+pct(z.tp1_pct)+') · TP2 '+(z.tp2||0)+' · Şimdiye kadar TP1 gören '+(z.observed_tp1||0);vg.append(b)")
 def selftest():
+    assert stop_fill(1,100,101,97,100,96,98) is None
+    assert stop_fill(-1,100,103,99,100,104,102) is None
+    assert stop_fill(1,100,101,97,97.5,96,98)==97.5
+    assert stop_fill(-1,100,103,99,102.5,104,102)==102.5
+    assert stop_fill(1,95,101,94,100,96,98)==95
+    assert stop_fill(-1,105,106,99,100,104,102)==105
+    w=[(0,100,103,97,100,1)]*40
+    assert wick_stop(100,1,96,2,1,w,w,"F2")==94
+    assert wick_stop(100,-1,104,2,1,w,w,"F2")==106
     # Closed 15m bars: aligned trend, pullback allowed, wrong side rejected.
     def synthetic(step):
         return [(i*Q,100+i*step-.05,100+i*step+.2,100+i*step-.2,100+i*step,100) for i in range(40)]
@@ -844,6 +925,22 @@ def selftest():
             variant_advance("SAME",[(t,100,101,94,95,1)])
             with v4.db() as c:
                 assert all(variant_port(c,m)["closed"]==1 and variant_port(c,m)["return_pct"]<0 for m in VARIANTS)
+                c.execute("DELETE FROM variant_paper")
+            rr=dict(r,symbol="WICK",model="F3",entry_qa=1,sl=96,soft_stop=98,anti_revision=ANTI_REV)
+            assert variant_add(rr,t)
+            quarter=[(t,100,101,97,100,1)]
+            fine=[(t,100,101,97,100,1),(t+FIVE,100,101,99,100,1),(t+2*FIVE,100,101,99,100,1)]
+            variant_advance("WICK",quarter)
+            with v4.db() as c:assert c.execute("SELECT status FROM variant_paper WHERE s='WICK'").fetchone()[0]=="WAIT"
+            variant_advance("WICK",quarter,fine)
+            with v4.db() as c:assert c.execute("SELECT status FROM variant_paper WHERE s='WICK'").fetchone()[0]=="OPEN"
+            quarter2=[(t+Q,100,101,97,97.5,1)]
+            fine2=[(t+Q+j*FIVE,100,101,97,97.5,1) for j in range(3)]
+            variant_advance("WICK",quarter2,fine2)
+            variant_advance("WICK",[(t+2*Q,98,111,98,110,1)])
+            with v4.db() as c:
+                assert c.execute("SELECT status FROM variant_paper WHERE s='WICK'").fetchone()[0]=="STOP"
+                assert c.execute("SELECT one,two FROM variant_audit WHERE s='WICK'").fetchone()==(1,1)
                 c.execute("DELETE FROM variant_paper")
             rf=dict(r,symbol="FTEST",model="F",entry_qa=1)
             assert add(rf,t)
