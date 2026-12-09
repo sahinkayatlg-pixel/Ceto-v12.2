@@ -750,7 +750,7 @@ def portfolio_lab():
     import sqlite3, collections, bisect, gc
     try:
         end=v4.now()//H*H
-        start=end-72*H
+        start=end-168*H
         cache=os.path.join(os.environ.get("CETO_MARKET_DIR","data"),"market.sqlite")
         def cv(raw):
             b=json.loads(raw);return (int(b[0]),float(b[1]),float(b[2]),float(b[3]),float(b[4]),float(b[7]))
@@ -768,7 +768,7 @@ def portfolio_lab():
         universe=sorted(set(hs)&set(qm))
         if "BTCUSDT" not in universe:raise ValueError("BTC missing")
         # Three prespecified candidates, identical portfolio rules; no leverage, no funding.
-        models=("A_BASE","B_PULLBACK","C_BREAKOUT")
+        models=("A_BASE","D_ALIGNED","E_REVERSAL","F_RELATIVE")
         def setup(model,sym,f,q,btc,bq,ctx,cut):
             c=q[-1][4];A=f["A"];qa=atr(q)
             if min(c,A,qa)<=0:return None
@@ -776,6 +776,46 @@ def portfolio_lab():
                 return candidate(sym,f,q,btc,c,cut,ctx,cut,bq=bq)
             cl=[x[4] for x in q];e9=ema(cl,9);e21=ema(cl,21);last=q[-1]
             d=1 if e9>e21 else -1
+            if model in ("D_ALIGNED","E_REVERSAL","F_RELATIVE"):
+                bc=[x[4] for x in bq];be9=ema(bc,9);be21=ema(bc,21)
+                vol=last[5]/max(1e-12,mean([x[5] for x in q[-21:-1]]))
+                def pct(x,n):return 100*(x[-1]/x[-1-n]-1)
+                body=abs(last[4]-last[1]);span=last[2]-last[3]
+                if span<=0 or body/span<.25 or body>1.5*qa or vol<1.1:return None
+                if (last[2]-c if d>0 else c-last[3])/span>.4:return None
+                if d*(c-e9)<=0 or d*(c-e9)>1.15*qa or d*(c-last[1])<=0:return None
+                if model=="D_ALIGNED":
+                    if ctx["direction"]!=d or f["d"]!=d or d*(be9-be21)<=0 or d*(f["c"]-f["e"])<=0:return None
+                    z=entry_setup(q,d,A)
+                    if not z or z[0]!="Pullback":return None
+                    entry=z[1]
+                    if d*(c-cl[-9])<.5*qa:return None
+                elif model=="E_REVERSAL":
+                    # A completed failed breakdown/breakout followed by a reclaim, not a blind countertrend.
+                    if ctx["direction"]==-d or d*(be9-be21)<0:return None
+                    old=q[-25:-5]
+                    level=min(x[3] for x in old) if d>0 else max(x[2] for x in old)
+                    swept=min(x[3] for x in q[-5:-1]) if d>0 else max(x[2] for x in q[-5:-1])
+                    if d*(swept-level)>-.15*qa or not .05*qa<d*(c-level)<1.0*qa:return None
+                    if d*(c-cl[-2])<.2*qa:return None
+                    entry=level
+                else:
+                    if ctx["direction"]==-d or d*(be9-be21)<0:return None
+                    if d*pct(cl,8)<.35 or d*pct(cl,16)<.6 or d*(pct(cl,8)-pct(bc,8))<.35 or d*(pct(cl,16)-pct(bc,16))<.6:return None
+                    if f["fast"] not in (d,0) or d*(c-f["e"])>1.3*A:return None
+                    z=entry_setup(q,d,A)
+                    if not z:return None
+                    entry=z[1]
+                sl=structural_stop(entry,d,A,qa,f["a"],q)
+                if sl is None:return None
+                risk=abs(entry-sl)
+                if not .006<=risk/entry<=.04 or risk<.75*A:return None
+                p1=entry+d*1.5*risk;p2=entry+d*6*risk
+                if min(p1,p2)<=0:return None
+                room=d*((f["hi"] if d>0 else f["lo"])-entry)
+                if model!="F_RELATIVE" and room<1.5*risk:return None
+                r=dict(symbol=sym,d=d,entry=entry,sl=sl,tp1=p1,tp2=p2,score=round(60+min(18,vol*6)+min(12,max(0,6*d*(pct(cl,8)-pct(bc,8))))),entry_qa=qa)
+                return r if entry_fresh(r,c) else None
             gate=final_direction(f,btc,ctx,d,q,bq)
             if not gate or d*(c-cl[-9])<.35*qa or d*(c-e9)<=0:return None
             vol=last[5]/max(1e-12,mean([x[5] for x in q[-21:-1]]))
@@ -845,10 +885,11 @@ def portfolio_lab():
                 done.append(profit)
             for t in range(lo,hi,Q):
                 # Orders are placed before this candle, based only on earlier closed candles.
-                for r in sorted(signals[model].get(t,[]),key=lambda x:(-x["score"],x["symbol"])):
+                batch=sorted(signals[model].get(t,[]),key=lambda x:(-x["score"],x["symbol"]))[:3]
+                for r in batch:
                     sym=r["symbol"]
                     if len(active)>=4 or sym in active:skipped+=1;continue
-                    nom=min(cash,.25*eq())
+                    nom=min(cash,.25*eq(),.005*eq()/max(.0001,abs(ret(r,r["sl"]))))
                     if nom<=1e-9:continue
                     cash-=nom;active[sym]=dict(r,nom=nom,open=False,real=0.,left=1.,mark=r["entry"],since=t,trail=r["sl"])
                 for sym,p in list(active.items()):
@@ -872,6 +913,13 @@ def portfolio_lab():
                         p["real"]+=.5*ret(p,p1);p["left"]=.5;p["trail"]=e
                     if p["left"]<1 and (h>=p2 if d>0 else l<=p2):
                         close(sym,p2);continue
+                    if model!="A_BASE" and p["open"] and not entered:
+                        # Exit early only after a confirmed loss of short-term momentum, with no future candle.
+                        last8=[qm[sym].get(t-j*Q) for j in range(7,-1,-1)]
+                        if all(last8) and t>=p["since"]+4*Q and p["left"]==1:
+                            cc=[x[4] for x in last8]
+                            if d*(c-ema(cc,5))<-.3*p["entry_qa"] and d*(c-e)<0:
+                                close(sym,c);continue
                     if model!="A_BASE" and p["left"]<1:
                         # Stop updated at candle close, active next candle only.
                         recent=[qm[sym].get(t-j*Q) for j in range(1,5)]
@@ -886,12 +934,12 @@ def portfolio_lab():
             for sym,p in list(active.items()):close(sym,p["mark"] if p["open"] else None)
             wins=sum(x>0 for x in done);losses=sum(x<0 for x in done);pos=sum(x for x in done if x>0);neg=-sum(x for x in done if x<0)
             return dict(return_pct=round(100*(cash-1),3),max_drawdown_pct=round(100*dd,3),trades=len(done),wins=wins,losses=losses,win_rate=round(100*wins/len(done),2) if done else None,pf=round(pos/neg,3) if neg else None,gaps=gaps,expired=expired,capacity_skips=skipped,boundary_exits=boundary)
-        split=start+48*H
+        split=end-24*H
         out={m:dict(first=run(m,start,split),holdout=run(m,split,end),whole=run(m,start,end),signals=sum(map(len,signals[m].values()))) for m in models}
-        print("PORTFOLIO_LAB "+json.dumps(dict(from_ms=start,to_ms=end,split_ms=split,cached_universe=len(universe),hours_covered=len(coverage),first_hours=sum(t<split for t,n in coverage),holdout_hours=sum(t>=split for t,n in coverage),min_detail=min((n for t,n in coverage),default=0),models=out,assumptions="100% starting capital; 4 positions max; each 25% equity max; 1x; fees and slippage included; no funding; closed candles; forced liquidation at boundaries; no live strategy changes"),ensure_ascii=False),flush=True)
+        print("PORTFOLIO_LAB2 "+json.dumps(dict(from_ms=start,to_ms=end,split_ms=split,cached_universe=len(universe),hours_covered=len(coverage),first_hours=sum(t<split for t,n in coverage),holdout_hours=sum(t>=split for t,n in coverage),min_detail=min((n for t,n in coverage),default=0),models=out,assumptions="100% starting capital; 4 positions max; 3 candidates per hour; each 25% equity max and 0.5% modeled initial risk; 1x; fees and slippage included; no funding; closed candles; forced liquidation at boundaries; exploratory reused data; no live strategy changes"),ensure_ascii=False),flush=True)
     except Exception as exc:
         import traceback
-        print("PORTFOLIO_LAB "+json.dumps(dict(error=str(exc),trace=traceback.format_exc())),flush=True)
+        print("PORTFOLIO_LAB2 "+json.dumps(dict(error=str(exc),trace=traceback.format_exc())),flush=True)
 
 
 if __name__=="__main__":
