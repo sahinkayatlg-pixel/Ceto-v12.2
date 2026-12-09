@@ -11,7 +11,10 @@ STOP_MULT=1.25
 MIN_STOP_ATR=1.75
 MIN_GROSS_RR=1.25
 MAX_STOP_PCT=.045*STOP_MULT
-REVISION='V16.6-VALIDATION-LAB'
+REVISION='V16.7-F-PAPER'
+PAPER_EQUITY=1000.0
+MAX_ACTIVE_F=4
+RISK_F=.005
 MAX_NEW_PER_SCAN=3
 # Experimental paper-only revision: B quarantined until independent validation.
 LEGACY_RISK=4.0
@@ -273,11 +276,83 @@ def dual_candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
         return a
     return None  # B is quarantined; a failed A gate cannot be bypassed.
 
+def f_setup(sym,f,q,btc,bq,ctx,cut):
+    model='F_RELATIVE'
+    c=q[-1][4];A=f["A"];qa=atr(q)
+    if min(c,A,qa)<=0:return None
+    if model=="A_BASE":
+        return candidate(sym,f,q,btc,c,cut,ctx,cut,bq=bq)
+    cl=[x[4] for x in q];e9=ema(cl,9);e21=ema(cl,21);last=q[-1]
+    d=1 if e9>e21 else -1
+    if model in ("D_ALIGNED","E_REVERSAL","F_RELATIVE"):
+        bc=[x[4] for x in bq];be9=ema(bc,9);be21=ema(bc,21)
+        vol=last[5]/max(1e-12,mean([x[5] for x in q[-21:-1]]))
+        def pct(x,n):return 100*(x[-1]/x[-1-n]-1)
+        body=abs(last[4]-last[1]);span=last[2]-last[3]
+        if span<=0 or body/span<.25 or body>1.5*qa or vol<1.1:return None
+        if (last[2]-c if d>0 else c-last[3])/span>.4:return None
+        if d*(c-e9)<=0 or d*(c-e9)>1.15*qa or d*(c-last[1])<=0:return None
+        if model=="D_ALIGNED":
+            if ctx["direction"]!=d or f["d"]!=d or d*(be9-be21)<=0 or d*(f["c"]-f["e"])<=0:return None
+            z=entry_setup(q,d,A)
+            if not z or z[0]!="Pullback":return None
+            entry=z[1]
+            if d*(c-cl[-9])<.5*qa:return None
+        elif model=="E_REVERSAL":
+            # A completed failed breakdown/breakout followed by a reclaim, not a blind countertrend.
+            if ctx["direction"]==-d or d*(be9-be21)<0:return None
+            old=q[-25:-5]
+            level=min(x[3] for x in old) if d>0 else max(x[2] for x in old)
+            swept=min(x[3] for x in q[-5:-1]) if d>0 else max(x[2] for x in q[-5:-1])
+            if d*(swept-level)>-.15*qa or not .05*qa<d*(c-level)<1.0*qa:return None
+            if d*(c-cl[-2])<.2*qa:return None
+            entry=level
+        else:
+            if ctx["direction"]==-d or d*(be9-be21)<0:return None
+            if d*pct(cl,8)<.35 or d*pct(cl,16)<.6 or d*(pct(cl,8)-pct(bc,8))<.35 or d*(pct(cl,16)-pct(bc,16))<.6:return None
+            if f["fast"] not in (d,0) or d*(c-f["e"])>1.3*A:return None
+            z=entry_setup(q,d,A)
+            if not z:return None
+            entry=z[1]
+        sl=structural_stop(entry,d,A,qa,f["a"],q)
+        if sl is None:return None
+        risk=abs(entry-sl)
+        if not .006<=risk/entry<=.04 or risk<.75*A:return None
+        p1=entry+d*1.5*risk;p2=entry+d*6*risk
+        if min(p1,p2)<=0:return None
+        room=d*((f["hi"] if d>0 else f["lo"])-entry)
+        if model!="F_RELATIVE" and room<1.5*risk:return None
+        r=dict(symbol=sym,d=d,entry=entry,sl=sl,tp1=p1,tp2=p2,score=round(60+min(18,vol*6)+min(12,max(0,6*d*(pct(cl,8)-pct(bc,8))))),entry_qa=qa)
+        return r if entry_fresh(r,c) else None
+    return None
+
+def f_candidate(s,f,q,btc,live,cutoff,ctx,quarter,reasons=None,bq=None):
+    if not f or not btc or not ctx or not bq or live<=0:return None
+    q=q[-40:];bq=bq[-40:]
+    if any(len(z)!=40 or z[-1][0]!=quarter-Q or any(y[0]-x[0]!=Q for x,y in zip(z,z[1:])) for z in (q,bq)):return None
+    r=f_setup(s,f,q,btc,bq,ctx,quarter)
+    if r and entry_fresh(r,live):
+        r.update(engine="F / Relative strength",model="F",market_regime=ctx["direction"],price=live)
+        return r
+    if reasons is not None:reasons["F: Filtre / giriş reddi"]=reasons.get("F: Filtre / giriş reddi",0)+1
+    return None
+
+def f_portfolio(c):
+    rows=c.execute("SELECT p.status,p.pnl,p.d,p.entry,m.nom,f.mark,p.hit FROM paper p JOIN f_state f ON f.s=p.s AND f.t=p.t JOIN metadata m ON m.s=p.s AND m.t=p.t").fetchall()
+    closed=sum(x[1] for x in rows if x[0] in ("STOP","TP2","TIME"))
+    reserved=sum(x[4] for x in rows if x[0] in ("WAIT","OPEN"))
+    floating=0.
+    for status,pnl,d,e,nom,mark,hit in rows:
+        if status=="OPEN":
+            floating+=pnl+nom*(.5 if hit else 1)*(d*(mark*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+mark/e))
+    return dict(equity=PAPER_EQUITY+closed+floating,cash=PAPER_EQUITY+closed-reserved,realized_pct=100*closed/PAPER_EQUITY,return_pct=100*(closed+floating)/PAPER_EQUITY,active=sum(x[0] in ("WAIT","OPEN") for x in rows))
+
 def init():
     v4.init()
     with v4.db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS metadata(s TEXT,t INTEGER,engine TEXT,regime TEXT,nom REAL,PRIMARY KEY(s,t))")
         c.execute("CREATE TABLE IF NOT EXISTS revisions(s TEXT,t INTEGER,revision TEXT NOT NULL,PRIMARY KEY(s,t))")
+        c.execute("CREATE TABLE IF NOT EXISTS f_state(s TEXT,t INTEGER,qa REAL,trail REAL,mark REAL,PRIMARY KEY(s,t))")
         c.execute("CREATE TABLE IF NOT EXISTS audit(s TEXT,t INTEGER,d INTEGER,tp1 REAL,tp2 REAL,last INTEGER,deadline INTEGER,one INTEGER DEFAULT 0,two INTEGER DEFAULT 0,done INTEGER DEFAULT 0,PRIMARY KEY(s,t))")
 def estimated_loss(entry,sl,nom,d=None):
     if d is None:d=1 if sl<entry else -1
@@ -289,10 +364,20 @@ def nominal(entry,sl,d=None):
 def add(r,eligible):
     with v4.LOCK,v4.db() as c:
         if c.execute("SELECT 1 FROM paper WHERE s=? AND status IN ('WAIT','OPEN')",(r["symbol"],)).fetchone():return False
+        nom=nominal(r["entry"],r["sl"])
+        if r.get("model")=="F":
+            port=f_portfolio(c)
+            if port["active"]>=MAX_ACTIVE_F:return False
+            hour=(eligible-Q)//H*H
+            if c.execute("SELECT count(*) FROM f_state WHERE t>=? AND t<?",(hour+Q,hour+H+Q)).fetchone()[0]>=MAX_NEW_PER_SCAN:return False
+            unit=estimated_loss(r["entry"],r["sl"],1,r["d"])
+            nom=min(port["cash"],.25*port["equity"],RISK_F*port["equity"]/max(.0001,unit))
+            if nom<=0:return False
         cur=c.execute("INSERT OR IGNORE INTO paper(s,t,d,entry,sl,tp1,tp2,score,status,last) VALUES(?,?,?,?,?,?,?,?,?,?)",(r["symbol"],eligible,r["d"],r["entry"],r["sl"],r["tp1"],r["tp2"],r["score"],"WAIT",eligible-Q))
         if cur.rowcount:
             c.execute("INSERT INTO revisions VALUES(?,?,?)",(r["symbol"],eligible,REVISION))
-            c.execute("INSERT INTO metadata VALUES(?,?,?,?,?)",(r["symbol"],eligible,r["engine"],{1:"UP",-1:"DOWN",0:"NEUTRAL"}[r.get("market_regime",r["d"])],nominal(r["entry"],r["sl"])))
+            c.execute("INSERT INTO metadata VALUES(?,?,?,?,?)",(r["symbol"],eligible,r["engine"],{1:"UP",-1:"DOWN",0:"NEUTRAL"}[r.get("market_regime",r["d"])],nom))
+            if r.get("model")=="F":c.execute("INSERT INTO f_state VALUES(?,?,?,?,?)",(r["symbol"],eligible,r["entry_qa"],r["sl"],r["entry"]))
         return bool(cur.rowcount)
 def fetchbars(s,interval,limit,cutoff,start=None):
     args=dict(symbol=s,interval=interval,limit=limit,endTime=cutoff-1)
@@ -305,8 +390,11 @@ def advance(s,rows):
             saved=c.execute("SELECT nom FROM metadata WHERE s=? AND t=?",(s,t)).fetchone()
             nom=saved[0] if saved else min(CAP,LEGACY_RISK*e/abs(e-sl))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(s,t)).fetchone()
-            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB","V16.5-DUAL-ENTRY-LAB","V16.5-STRUCTURE-RISK-LAB",REVISION) else 6*H
+            wait_limit=H if rev and rev[0] in ("V5.3-ENTRY-LAB","V5.3.1-REVERSAL-LAB","V5.3.2-DISCOVERY-LAB","V16.5-BALANCED-LAB","V16.5-DUAL-ENTRY-LAB","V16.5-STRUCTURE-RISK-LAB","V16.6-VALIDATION-LAB",REVISION) else 6*H
             def gain(px,share):return nom*share*(d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e))
+            fst=c.execute("SELECT qa,trail,mark FROM f_state WHERE s=? AND t=?",(s,t)).fetchone()
+            qa,trail,mark=fst if fst else (0,sl,e)
+            history={row[0]:row for row in rows}
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
                 if ts!=last+Q:break
@@ -318,18 +406,32 @@ def advance(s,rows):
                     if d*(o-sl)<=0 or (not touched and d*((l if d>0 else h)-sl)<=0):status="INVALID_SL";break
                     if not touched:continue
                     status="OPEN";entered=True
-                effective=e if hit else sl
+                mark=close
+                effective=trail if fst else (e if hit else sl)
                 if l<=effective if d>0 else h>=effective:
                     pnl+=gain(min(o,effective) if d>0 else max(o,effective),.5 if hit else 1);status="STOP"
                     if not hit:c.execute("INSERT OR IGNORE INTO audit(s,t,d,tp1,tp2,last,deadline) VALUES(?,?,?,?,?,?,?)",(s,t,d,tp1,tp2,ts,t+72*H))
                     break
                 if not hit and not entered and (h>=tp1 if d>0 else l<=tp1):
                     pnl+=gain(tp1,.5);hit=1
+                    if fst:trail=e
                 if hit and (h>=tp2 if d>0 else l<=tp2):
                     pnl+=gain(tp2,.5);status="TP2";break
+                if fst and not entered:
+                    if not hit and ts>=t+4*Q:
+                        last8=[history.get(ts-j*Q) for j in range(7,-1,-1)]
+                        if all(last8) and d*(close-ema([x[4] for x in last8],5))<-.3*qa and d*(close-e)<0:
+                            pnl+=gain(close,1);status="TIME";break
+                    if hit:
+                        recent=[history.get(ts-j*Q) for j in range(1,5)]
+                        if all(recent):
+                            swing=min(x[3] for x in recent) if d>0 else max(x[2] for x in recent)
+                            proposed=swing-d*.2*abs(e-sl)
+                            if d*(close-proposed)>0 and d*(proposed-trail)>0:trail=proposed
                 if ts>=t+72*H:
                     pnl+=gain(close,.5 if hit else 1);status="TIME";break
             c.execute("UPDATE paper SET status=?,last=?,hit=?,pnl=? WHERE s=? AND t=?",(status,last,hit,pnl,s,t))
+            if fst:c.execute("UPDATE f_state SET trail=?,mark=? WHERE s=? AND t=?",(trail,mark,s,t))
         for t,d,tp1,tp2,last,deadline,one,two,done in c.execute("SELECT t,d,tp1,tp2,last,deadline,one,two,done FROM audit WHERE s=? AND done=0",(s,)).fetchall():
             for ts,o,h,l,close,vol in rows:
                 if ts<=last:continue
@@ -360,6 +462,8 @@ def fixed():
             a=c.execute("SELECT engine,nom FROM metadata WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
             if a:r.update(engine=a[0],nominal=a[1],effective_sl=r["entry"] if r["hit"] else r["sl"],risk_usdt=round(estimated_loss(r["entry"],r["sl"],a[1]),2),risk_pct=round(100*abs(r["entry"]-r["sl"])/r["entry"],2))
             rev=c.execute("SELECT revision FROM revisions WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
+            fst=c.execute("SELECT trail FROM f_state WHERE s=? AND t=?",(r["symbol"],r["eligible_at"])).fetchone()
+            if fst:r["effective_sl"]=fst[0]
             r["revision"]=rev[0] if rev else "V5.2 eski"
             r["legacy"]=r["revision"]!=REVISION
     return out
@@ -399,6 +503,7 @@ def dashboard():
         sql="SELECT count(*),coalesce(sum(p.pnl>0),0),coalesce(sum(p.pnl<0),0),coalesce(sum(p.pnl),0) FROM paper p LEFT JOIN revisions r ON r.s=p.s AND r.t=p.t WHERE p.status IN ('STOP','TP2','TIME')"
         alltime=summary(c.execute(sql).fetchone())
         current=summary(c.execute(sql+" AND r.revision=?",(REVISION,)).fetchone())
+        current.update(f_portfolio(c))
     return dict(btc=btc,market=dict(REGIME),alltime=alltime,current=current,asof=v4.now())
 
 def collector():
@@ -421,11 +526,11 @@ def collector():
                 track=c.execute("SELECT s,min(last) FROM (SELECT s,last FROM paper WHERE status IN ('WAIT','OPEN') UNION ALL SELECT s,last FROM audit WHERE done=0) GROUP BY s").fetchall()
             for s,last in track:
                 if s in universe and last+Q<qc:
-                    rows=fetchbars(s,"15m",min(1500,(qc-last-Q)//Q),qc,last+Q)
+                    rows=fetchbars(s,"15m",min(1500,(qc-last)//Q+7),qc,last-7*Q)
                     advance(s,rows);time.sleep(.15)
             scan=manual or last_hour!=cutoff
             if scan:
-                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="running",message="V5.3 adayları taranıyor…",new=0)
+                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="running",message="V16.7 F adayları taranıyor…",new=0)
                 def load(s):
                     a=v4.history(s)
                     if len(a)<205 or a[-1][0]!=cutoff-H or any(y[0]-x[0]!=H for x,y in zip(a,a[1:])):
@@ -468,7 +573,7 @@ def collector():
                                 missing+=1;count("Eksik 15dk veri")
                             else:
                                 covered+=1;detail+=1
-                                r=dual_candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
+                                r=f_candidate(s,f,q,btc,q[-1][4],cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
                                 if r:candidates.append(r)
                         attempted+=1
                         v4.STATE.update(covered=covered,attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
@@ -482,25 +587,26 @@ def collector():
                 for old in sorted(candidates,key=lambda r:-r["score"])[:30]:
                     sym=old["symbol"]
                     q=fetchbars(sym,"15m",40,quarter)
-                    r=dual_candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
+                    r=f_candidate(sym,fs[sym],q,btc,fresh_prices.get(sym,0),cutoff,ctx,quarter,reasons,bq=btc_q(quarter))
                     if r:checked.append(r)
                 final_prices={x["symbol"]:float(x["lastPrice"]) for x in v4.get("/fapi/v1/ticker/24hr") if x["symbol"] in universe}
                 candidates=[r for r in checked if entry_fresh(r,final_prices.get(r["symbol"],0))]
                 if len(checked)>len(candidates):count("Son fiyat teyidi",len(checked)-len(candidates))
+                if covered<.75*len(symbols):count("Eksik kapsam");candidates=[]
                 if v4.now()//Q*Q!=quarter:
                     if candidates:count("Mum değişti",len(candidates))
                     candidates=[]
                 if v4.now()//H*H!=cutoff:raise RuntimeError("Saat değişti; tekrar taranacak")
                 # No retroactive fills: earliest first complete quarter after scan.
                 eligible=(v4.now()//Q+1)*Q
-                new=0;models={"A":0,"B":0}
-                for r in sorted(candidates,key=lambda r:(-r["score"],r["symbol"])):
+                new=0;models={"F":0}
+                for r in sorted(candidates,key=lambda r:(-r["score"],r["symbol"]))[:MAX_NEW_PER_SCAN]:
                     if new>=MAX_NEW_PER_SCAN:count("Deneme sinyal kotası");continue
                     if add(r,eligible):
                         new+=1;models[r["model"]]+=1
                     else:count("Aktif / mükerrer işlem")
                 last_hour=cutoff
-                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal (A: {models['A']} / B: {models['B']}) · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
+                with v4.SCAN_LOCK:v4.SCAN_STATUS.update(status="done",message=f"{new} yeni sabit sanal sinyal (F: {models['F']}) · {covered}/{len(symbols)} değerlendirildi · {missing} eksik veri · {REGIME['label']}",last_scan=v4.now(),new=new)
                 v4.STATE.update(covered=covered,selected=len(symbols),attempted=attempted,missing=missing,detail=detail,rejections=dict(reasons),scan_seconds=round(time.monotonic()-started,1))
                 print(f"{REVISION} scan {attempted}/{len(symbols)} detail={detail} missing={missing} new={new} models={models} seconds={time.monotonic()-started:.1f} reasons={reasons}",flush=True)
             with v4.db() as c:c.execute("DELETE FROM bars WHERE t<?",(cutoff-260*H,))
@@ -525,6 +631,9 @@ v4.PERF_PAGE=v4.PERF_PAGE.replace("Guardian V5.3.2 DISCOVERY LAB Performans","To
 
 v4.PAGE=v4.PAGE.replace("TolgFutures V16.5","TolgFutures V16.6").replace(" · V16.5\u0027"," · V16.6\u0027").replace("Aktif algoritma · Ayrı performans","V16.6 · Doğrulama (sanal)").replace("<section><button id=\"scan\">","<section><strong>V16.6 · TEST MODU</strong><p>B motoru karantinada. Yeni A sinyalleri yalnızca sanal doğrulama içindir; eski kayıtlar korunur. Kârlılık henüz doğrulanmadı.</p></section><section><button id=\"scan\">",1)
 v4.PERF_PAGE=v4.PERF_PAGE.replace("TolgFutures V16.5","TolgFutures V16.6")
+
+v4.PAGE=v4.PAGE.replace("TolgFutures V16.6","TolgFutures V16.7 F").replace("V16.6 · TEST MODU","V16.7 F · SANAL TEST").replace("V16.6 · Doğrulama (sanal)","V16.7 F · Portföy getirisi").replace("B motoru karantinada. Yeni A sinyalleri yalnızca sanal doğrulama içindir; eski kayıtlar korunur. Kârlılık henüz doğrulanmadı.","Yalnız F motoru yeni sanal sinyal üretir. 1x, en fazla 4 pozisyon, başlangıç riski %0,5. Eski kayıtlar korunur. Kârlılık doğrulanmadı.").replace("dashMoney(c.net)","dashPct(c.return_pct)").replace(" · V16.6'"," · V16.7 F'")
+v4.PERF_PAGE=v4.PERF_PAGE.replace("TolgFutures V16.6","TolgFutures V16.7 F")
 
 def selftest():
     # Closed 15m bars: aligned trend, pullback allowed, wrong side rejected.
@@ -554,6 +663,16 @@ def selftest():
             r=dict(symbol="TEST",d=1,entry=100,sl=95,tp1=106,tp2=110,score=90,engine="Pullback")
             assert add(r,t) and not add(r,t)
             assert nominal(100,95)==CAP
+            rf=dict(r,symbol="FTEST",model="F",entry_qa=1)
+            assert add(rf,t)
+            with v4.db() as c:
+                fn=c.execute("SELECT nom FROM metadata WHERE s='FTEST'").fetchone()[0]
+                assert estimated_loss(100,95,fn)<=PAPER_EQUITY*RISK_F+1e-8
+                assert f_portfolio(c)["active"]==1
+            advance("FTEST",[(t,100,101,94,95,1)])
+            with v4.db() as c:
+                assert f_portfolio(c)["realized_pct"]<0
+                c.execute("DELETE FROM paper WHERE s='FTEST'");c.execute("DELETE FROM f_state WHERE s='FTEST'");c.execute("DELETE FROM audit WHERE s='FTEST'")
             assert estimated_loss(100,95,CAP)>estimated_loss(100,98,CAP)>4
             bars=[(0,100,100.6,99.4,100,1)]*5
             for d in (1,-1):
@@ -948,7 +1067,7 @@ if __name__=="__main__":
         assert v4.route("/pump/api/scan?x=1")=="/pump/api/scan"
     else:
         init();pump.init();market.install(v4)
-        threading.Thread(target=portfolio_lab,daemon=True).start()
+        print("V16.7 F PAPER ACTIVE; no real orders",flush=True)
         threading.Thread(target=collector,daemon=True).start()
         threading.Thread(target=pump.worker,daemon=True).start()
         v4.ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),CombinedHandler).serve_forever()
