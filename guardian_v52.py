@@ -744,13 +744,163 @@ def replay_saved_signals():
         print("V166_REPLAY "+json.dumps(dict(error=str(exc))),flush=True)
 
 
+
+def portfolio_lab():
+    """Independent read-only full cached-universe replay, no live signal changes."""
+    import sqlite3, collections, bisect, gc
+    try:
+        end=v4.now()//H*H
+        start=end-72*H
+        cache=os.path.join(os.environ.get("CETO_MARKET_DIR","data"),"market.sqlite")
+        def cv(raw):
+            b=json.loads(raw);return (int(b[0]),float(b[1]),float(b[2]),float(b[3]),float(b[4]),float(b[7]))
+        hm=collections.defaultdict(dict)
+        with sqlite3.connect("file:"+os.path.abspath(v4.DB)+"?mode=ro",uri=True,timeout=20) as db:
+            for sym,t,o,h,l,c,v in db.execute("SELECT s,t,o,h,l,c,v FROM bars WHERE t>=? AND t<?",(start-240*H,end)):
+                hm[sym][t]=(t,o,h,l,c,v)
+        with sqlite3.connect("file:"+os.path.abspath(cache)+"?mode=ro",uri=True,timeout=20) as db:
+            for sym,t,raw in db.execute("SELECT s,t,row FROM candles WHERE i='1h' AND t>=? AND t<?",(start-240*H,end)):
+                hm[sym][t]=cv(raw)
+            qm=collections.defaultdict(dict)
+            for sym,t,raw in db.execute("SELECT s,t,row FROM candles WHERE i='15m' AND t>=? AND t<?",(start-40*Q,end)):
+                qm[sym][t]=cv(raw)
+        hs={sym:sorted(x.values()) for sym,x in hm.items()};del hm;gc.collect()
+        universe=sorted(set(hs)&set(qm))
+        if "BTCUSDT" not in universe:raise ValueError("BTC missing")
+        # Three prespecified candidates, identical portfolio rules; no leverage, no funding.
+        models=("A_BASE","B_PULLBACK","C_BREAKOUT")
+        def setup(model,sym,f,q,btc,bq,ctx,cut):
+            c=q[-1][4];A=f["A"];qa=atr(q)
+            if min(c,A,qa)<=0:return None
+            if model=="A_BASE":
+                return candidate(sym,f,q,btc,c,cut,ctx,cut,bq=bq)
+            cl=[x[4] for x in q];e9=ema(cl,9);e21=ema(cl,21);last=q[-1]
+            d=1 if e9>e21 else -1
+            gate=final_direction(f,btc,ctx,d,q,bq)
+            if not gate or d*(c-cl[-9])<.35*qa or d*(c-e9)<=0:return None
+            vol=last[5]/max(1e-12,mean([x[5] for x in q[-21:-1]]))
+            if model=="B_PULLBACK":
+                z=entry_setup(q,d,A)
+                if not z:return None
+                _,entry,_,_,score=z
+                if vol<1.05 or d*(c-f["e"])>1.5*A:return None
+            else:
+                level=(max(x[2] for x in q[-21:-1]) if d>0 else min(x[3] for x in q[-21:-1]))
+                if not .08*qa<=d*(c-level)<=.8*qa or vol<1.5:return None
+                if d*(c-last[1])<.25*qa or d*(c-e9)>2*qa:return None
+                entry=level;score=30
+            sl=structural_stop(entry,d,A,qa,f["a"],q)
+            if sl is None:return None
+            risk=abs(entry-sl)
+            if risk<.75*A or not .004<=risk/entry<=.045:return None
+            p1=entry+d*1.5*risk;p2=entry+d*3*risk
+            if min(p1,p2)<=0:return None
+            # Pullbacks require room to first target; breakouts may have no nearby historical ceiling.
+            if model=="B_PULLBACK" and d*((f["hi"] if d>0 else f["lo"])-entry)<1.5*risk:return None
+            r=dict(symbol=sym,d=d,entry=entry,sl=sl,tp1=p1,tp2=p2,score=round(score+gate[1]+min(20,10*vol)+min(10,10*d*(c-cl[-9])/A)),entry_qa=qa)
+            if not entry_fresh(r,c):return None
+            return r
+        # Generate signals only from data available at each hourly decision.
+        signals={m:{} for m in models};coverage=[]
+        for cut in range(start,end,H):
+            ff={}
+            for sym in universe:
+                rows=hs[sym];i=bisect.bisect_left(rows,(cut,))
+                f=features(rows[max(0,i-240):i],cut)
+                if f:ff[sym]=f
+            btc=ff.get("BTCUSDT")
+            ctx=market_context(btc,[f for sym,f in ff.items() if sym!="BTCUSDT"],max(1,len(universe)-1))
+            if not ctx:continue
+            def prev(sym):
+                rows=qm[sym];q=[rows.get(t) for t in range(cut-40*Q,cut,Q)]
+                return q if all(q) else None
+            bq=prev("BTCUSDT")
+            if not bq:continue
+            qvalid=0
+            for sym,f in ff.items():
+                q=prev(sym)
+                if not q:continue
+                qvalid+=1
+                for m in models:
+                    r=setup(m,sym,f,q,btc,bq,ctx,cut)
+                    if r:signals[m].setdefault(cut+Q,[]).append(r)
+            # If <75% of cached universe has detailed inputs this decision is unusable.
+            if qvalid<.75*len(universe):
+                for m in models:signals[m].pop(cut+Q,None)
+                continue
+            coverage.append((cut,qvalid))
+        def run(model,lo,hi):
+            cash=1.;active={};done=[];peak=1.;dd=0.;gaps=0;expired=0;skipped=0;filled=0
+            def ret(p,px):
+                d=p["d"];e=p["entry"]
+                return d*(px*(1-d*SLIP)-e*(1+d*SLIP))/e-FEE*(1+px/e)
+            def eq():
+                return cash+sum(p["nom"]*(1+p["real"]+(p["left"]*ret(p,p["mark"]) if p["open"] else 0)) for p in active.values())
+            def close(sym,px=None):
+                nonlocal cash
+                p=active.pop(sym)
+                if not p["open"]:cash+=p["nom"];return
+                if px is not None:p["real"]+=p["left"]*ret(p,px)
+                profit=p["nom"]*p["real"];cash+=p["nom"]+profit
+                done.append(profit)
+            for t in range(lo,hi,Q):
+                # Orders are placed before this candle, based only on earlier closed candles.
+                for r in sorted(signals[model].get(t,[]),key=lambda x:(-x["score"],x["symbol"])):
+                    sym=r["symbol"]
+                    if len(active)>=4 or sym in active:skipped+=1;continue
+                    nom=min(cash,.25*eq())
+                    if nom<=1e-9:continue
+                    cash-=nom;active[sym]=dict(r,nom=nom,open=False,real=0.,left=1.,mark=r["entry"],since=t,trail=r["sl"])
+                for sym,p in list(active.items()):
+                    row=qm[sym].get(t)
+                    if row is None:
+                        gaps+=1
+                        # Do not pretend missing candles are successful; conservative stop for open exposure.
+                        close(sym,p["trail"] if p["open"] else None);continue
+                    ts,o,h,l,c,v=row;d=p["d"];e=p["entry"];sl=p["trail"];p1=p["tp1"];p2=p["tp2"];entered=False
+                    if not p["open"]:
+                        if t>=p["since"]+H:expired+=1;close(sym);continue
+                        touched=l<=e<=h
+                        if d*(o-p2)>=0 or d*(o-sl)<=0 or (not touched and (d*((h if d>0 else l)-p2)>=0 or d*((l if d>0 else h)-sl)<=0)):
+                            expired+=1;close(sym);continue
+                        if not touched:continue
+                        p["open"]=True;entered=True;filled+=1
+                    p["mark"]=c
+                    if (l<=sl if d>0 else h>=sl):
+                        close(sym,min(o,sl) if d>0 else max(o,sl));continue
+                    if p["left"]==1 and not entered and (h>=p1 if d>0 else l<=p1):
+                        p["real"]+=.5*ret(p,p1);p["left"]=.5;p["trail"]=e
+                    if p["left"]<1 and (h>=p2 if d>0 else l<=p2):
+                        close(sym,p2);continue
+                    if model!="A_BASE" and p["left"]<1:
+                        # Stop updated at candle close, active next candle only.
+                        recent=[qm[sym].get(t-j*Q) for j in range(1,5)]
+                        if all(recent):
+                            swing=min(x[3] for x in recent) if d>0 else max(x[2] for x in recent)
+                            proposed=swing-d*.2*abs(e-p["sl"])
+                            if d*(c-proposed)>0 and d*(proposed-p["trail"])>0:p["trail"]=proposed
+                    if t>=p["since"]+72*H:close(sym,c)
+                value=eq();peak=max(peak,value);dd=max(dd,(peak-value)/peak)
+            # Liquidate at last observable mark, disclose boundary exits.
+            boundary=sum(p["open"] for p in active.values())
+            for sym,p in list(active.items()):close(sym,p["mark"] if p["open"] else None)
+            wins=sum(x>0 for x in done);losses=sum(x<0 for x in done);pos=sum(x for x in done if x>0);neg=-sum(x for x in done if x<0)
+            return dict(return_pct=round(100*(cash-1),3),max_drawdown_pct=round(100*dd,3),trades=len(done),wins=wins,losses=losses,win_rate=round(100*wins/len(done),2) if done else None,pf=round(pos/neg,3) if neg else None,gaps=gaps,expired=expired,capacity_skips=skipped,boundary_exits=boundary)
+        split=start+48*H
+        out={m:dict(first=run(m,start,split),holdout=run(m,split,end),whole=run(m,start,end),signals=sum(map(len,signals[m].values()))) for m in models}
+        print("PORTFOLIO_LAB "+json.dumps(dict(from_ms=start,to_ms=end,split_ms=split,cached_universe=len(universe),hours_covered=len(coverage),first_hours=sum(t<split for t,n in coverage),holdout_hours=sum(t>=split for t,n in coverage),min_detail=min((n for t,n in coverage),default=0),models=out,assumptions="100% starting capital; 4 positions max; each 25% equity max; 1x; fees and slippage included; no funding; closed candles; forced liquidation at boundaries; no live strategy changes"),ensure_ascii=False),flush=True)
+    except Exception as exc:
+        import traceback
+        print("PORTFOLIO_LAB "+json.dumps(dict(error=str(exc),trace=traceback.format_exc())),flush=True)
+
+
 if __name__=="__main__":
     if "--self-test" in sys.argv:
         selftest();pump.selftest();market.selftest()
         assert v4.route("/pump/api/scan?x=1")=="/pump/api/scan"
     else:
         init();pump.init();market.install(v4)
-        threading.Thread(target=replay_saved_signals,daemon=True).start()
+        threading.Thread(target=portfolio_lab,daemon=True).start()
         threading.Thread(target=collector,daemon=True).start()
         threading.Thread(target=pump.worker,daemon=True).start()
         v4.ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","10000"))),CombinedHandler).serve_forever()
