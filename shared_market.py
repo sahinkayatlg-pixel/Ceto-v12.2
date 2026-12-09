@@ -21,7 +21,8 @@ DATA_DIR=Path(os.getenv("CETO_MARKET_DIR","data"))
 COOLDOWN_FILE=DATA_DIR/"market_cooldown.json"
 DISK=None
 DISK_LOCK=threading.RLock()
-MAX_KEYS=1800
+MAX_KEYS=96  # SQLite is the full cache; RAM holds only a small hot set.
+MAX_BARS_PER_KEY=260
 STEP={"5m":300000,"15m":900000,"1h":3600000}
 
 def remaining():
@@ -87,11 +88,16 @@ def disk_init():
         db.execute("CREATE TABLE IF NOT EXISTS metadata(path TEXT PRIMARY KEY,saved REAL,value TEXT)")
         db.execute("DELETE FROM candles WHERE t<?",(int(time.time()*1000)-30*86400000,))
 
-def disk_read(key):
+def disk_read(key,start,cutoff):
     if DISK is None:return {}
     with DISK_LOCK,sqlite3.connect(DISK,timeout=15) as db:
-        rows=db.execute("SELECT t,row FROM candles WHERE s=? AND i=? ORDER BY t DESC LIMIT 1500",key).fetchall()
+        rows=db.execute("SELECT t,row FROM candles WHERE s=? AND i=? AND t>=? AND t<? ORDER BY t",key+(start,cutoff)).fetchall()
     return {t:json.loads(row) for t,row in rows}
+
+def keep_hot(key,rows):
+    # Called under BAR_LOCK. Preserve newer websocket rows and cap every path.
+    hot=dict(rows);hot.update(BARS.get(key,{}))
+    put(BARS,key,{t:hot[t] for t in sorted(hot)[-MAX_BARS_PER_KEY:]},MAX_KEYS)
 
 def disk_write(key,rows):
     if DISK is None or not rows:return
@@ -119,12 +125,14 @@ def cached_bars(path,q):
     with BAR_LOCK:
         if len(WANTED)<900:WANTED.add(key)
         old=dict(BARS.get(key,{}))
-    if not old:
-        old=disk_read(key)
-        if old:
-            with BAR_LOCK:
-                old.update(BARS.get(key,{}));put(BARS,key,old,MAX_KEYS)
     expected=list(range(start,cutoff,step))
+    if any(t not in old for t in expected):
+        # An evicted or partial RAM series is recovered from disk before REST.
+        persisted=disk_read(key,start,cutoff)
+        persisted.update(old);old=persisted
+    with BAR_LOCK:
+        old.update(BARS.get(key,{}))
+        if old:keep_hot(key,old)
     missing=[t for t in expected if t not in old]
     if not missing:
         STATS["hits"]+=1;return [old[t] for t in expected]
@@ -138,7 +146,7 @@ def cached_bars(path,q):
         for b in raw:
             if int(b[6])<cutoff:merged[int(b[0])]=b
         # Retain actual closed candles only; never fill gaps synthetically.
-        put(BARS,key,{t:merged[t] for t in sorted(merged)[-max(260,min(1500,limit)): ]},MAX_KEYS)
+        put(BARS,key,{t:merged[t] for t in sorted(merged)[-MAX_BARS_PER_KEY:]},MAX_KEYS)
     disk_write(key,[b for b in raw if int(b[6])<cutoff])
     return [merged[t] for t in expected if t in merged]
 
@@ -203,7 +211,7 @@ def ingest_kline(obj):
     with BAR_LOCK:
         if key not in WANTED:return False
         old=dict(BARS.get(key,{}));old[t]=row
-        put(BARS,key,{x:old[x] for x in sorted(old)[-260:]},MAX_KEYS)
+        put(BARS,key,{x:old[x] for x in sorted(old)[-MAX_BARS_PER_KEY:]},MAX_KEYS)
         STATS["kline_events"]+=1
     disk_write(key,[row])
     return True
@@ -282,6 +290,24 @@ def selftest():
         assert ingest_kline({"k":{"s":"TEST","i":"5m","x":True,"t":1200000,"T":1499999,"o":"1","h":"2","l":"0.5","c":"1","v":"1","q":"1","n":1,"V":"1","Q":"1"}})
         assert len(get(q+"1499999"))==3 and len(calls)==2
         assert not ingest_kline({"k":{"x":False,"i":"5m"}})
+        # Regression: bounded hot cache even for a large disk-restored series.
+        with BAR_LOCK:
+            for i in range(MAX_KEYS+5):keep_hot((str(i),"5m"),{t:[t] for t in range(MAX_BARS_PER_KEY+5)})
+            assert len(BARS)==MAX_KEYS and all(len(rows)<=MAX_BARS_PER_KEY for rows in BARS.values())
+        # A partial hot hit must restore older requested bars from SQLite, not REST.
+        import tempfile
+        global DISK
+        saved_disk=DISK
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                DISK=Path(folder)/"test.sqlite"
+                with sqlite3.connect(DISK) as db:db.execute("CREATE TABLE candles(s TEXT,i TEXT,t INTEGER,row TEXT,PRIMARY KEY(s,i,t))")
+                key=("TEST","5m");rows=[[t,"1","2","0.5","1","1",t+299999,"1",1,"1","1","0"] for t in range(0,900000,300000)]
+                disk_write(key,rows)
+                with BAR_LOCK:keep_hot(key,{rows[-1][0]:rows[-1]})
+                before=len(calls)
+                assert get(q+"899999")==rows and len(calls)==before
+        finally:DISK=saved_disk
         assert retry_deadline({"Retry-After":"180"},"",418,100)==285
         assert retry_deadline({},"IP banned until 2000000000000",418,100)>=2000000000
         BASE.COOLDOWN=time.time()+60
