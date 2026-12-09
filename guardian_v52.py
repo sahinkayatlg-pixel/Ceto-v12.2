@@ -635,6 +635,12 @@ v4.PERF_PAGE=v4.PERF_PAGE.replace("TolgFutures V16.5","TolgFutures V16.6")
 v4.PAGE=v4.PAGE.replace("TolgFutures V16.6","TolgFutures V16.7 F").replace("V16.6 · TEST MODU","V16.7 F · SANAL TEST").replace("V16.6 · Doğrulama (sanal)","V16.7 F · Portföy getirisi").replace("B motoru karantinada. Yeni A sinyalleri yalnızca sanal doğrulama içindir; eski kayıtlar korunur. Kârlılık henüz doğrulanmadı.","Yalnız F motoru yeni sanal sinyal üretir. 1x, en fazla 4 pozisyon, başlangıç riski %0,5. Eski kayıtlar korunur. Kârlılık doğrulanmadı.").replace("dashMoney(c.net)","dashPct(c.return_pct)").replace(" · V16.6'"," · V16.7 F'")
 v4.PERF_PAGE=v4.PERF_PAGE.replace("TolgFutures V16.6","TolgFutures V16.7 F")
 
+
+# Fresh dashboard cohort; historic paper data remains intact and available in the archive.
+v4.PAGE=v4.PAGE.replace("Geçmiş başarı · Tümü","V16.7 F · Başarı").replace("Geçmiş net kâr · Tümü","V16.7 F · Toplam portföy getirisi").replace("V16.7 F · Portföy getirisi","V16.7 F · Kapanan işlemler").replace("a=d.alltime,c=d.current","a=d.current,c=d.current").replace("dashMoney(a.net)","dashPct(a.return_pct)").replace("dashColor('allNet',a.net)","dashColor('allNet',a.return_pct)").replace("dashPct(c.win_rate);el('currentCount')","String(c.closed);el('currentCount')").replace("dashPct(c.return_pct);el('dashStatus')","dashPct(c.realized_pct)+' gerçekleşen';el('dashStatus')").replace("d.fixed.active.slice().sort","d.fixed.active.filter(a=>!a.legacy).sort").replace("render('recent',d.fixed.recent,fresh)","render('recent',d.fixed.recent.filter(a=>!a.legacy),fresh)").replace("Son kapanan / sona eren sinyaller","V16.7 F · Son kapanan / sona eren sinyaller").replace("Sabit aktif sinyaller","V16.7 F · Sabit aktif sinyaller").replace("Sanal gerçekleşen: '+Number(a.pnl).toFixed(2)+' USDT'","Portföye gerçekleşen katkı: '+(Number(a.pnl)/10).toFixed(2)+'%'")
+v4.PAGE=v4.PAGE.replace("Detaylı performans →","V16.7 F performansı →")
+CURRENT_PERF_PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>V16.7 F Performans</title><style>body{font:16px system-ui;background:#101722;color:#e5edf7;margin:16px}h1{color:#73e2ba;font-size:24px}a{color:#73e2ba}section{background:#1c2839;padding:16px;border-radius:12px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.tile{background:#101722;border-radius:9px;padding:14px}.tile b{display:block;font-size:24px}small{color:#abb8cd}</style><h1>V16.7 F · Performans</h1><a href="/">← Canlı tarama</a><section><small>Yeni sürümün bağımsız sanal portföyü · 1x · Komisyon ve kayma dahil, fonlama hariç</small><div class="grid" id="metrics"></div><p id="status">Veri bekleniyor…</p></section><p><a href="/performance/archive">Önceki sürümler ve tüm kayıtlar (arşiv) →</a></p><script>const el=id=>document.getElementById(id),pct=n=>n==null?'—':Number(n).toFixed(2)+'%';async function refresh(){try{let r=await fetch('/api/dashboard',{cache:'no-store'});if(!r.ok)throw Error(r.status);let d=await r.json(),c=d.current,m=el('metrics');m.replaceChildren();for(let [k,v] of [['Toplam portföy getirisi',pct(c.return_pct)],['Gerçekleşen getiri',pct(c.realized_pct)],['Başarı',pct(c.win_rate)],['Kapanan işlem',c.closed],['Kazanç / zarar',c.wins+' / '+c.losses],['Aktif / bekleyen',c.active]]){let x=document.createElement('div');x.className='tile';let a=document.createElement('small');a.textContent=k;let b=document.createElement('b');b.textContent=v;x.append(a,b);m.append(x)}el('status').textContent='Sadece V16.7 F · '+new Date(d.asof).toLocaleString()}catch(e){el('status').textContent='Veri okunamadı'}}refresh();setInterval(refresh,5000)</script></html>"""
+
 def selftest():
     # Closed 15m bars: aligned trend, pullback allowed, wrong side rejected.
     def synthetic(step):
@@ -654,6 +660,9 @@ def selftest():
         assert alternative_entry("TEST",f,test,dict(direction=side),40*Q,synthetic(.04*side),last[4]*1.1) is None
     assert "setInterval(refresh,5000)</script><script>let dashBusy=false;" in v4.PAGE
     assert v4.PAGE.count("<script>")==v4.PAGE.count("</script>")==2
+    assert "a=d.current,c=d.current" in v4.PAGE and "Geçmiş net kâr · Tümü" not in v4.PAGE
+    assert "d.fixed.recent.filter(a=>!a.legacy)" in v4.PAGE
+    assert "/performance/archive" in CURRENT_PERF_PAGE
     import tempfile
     old=v4.DB
     try:
@@ -749,6 +758,10 @@ class CombinedHandler(v4.Handler):
         return True
     def send(self,*args,**kwargs):return pump.Handler.send(self,*args,**kwargs)
     def do_GET(self):
+        if v4.route(self.path)=="/performance":
+            return self.send(CURRENT_PERF_PAGE.encode(),"text/html; charset=utf-8")
+        if v4.route(self.path)=="/performance/archive":
+            return self.send(v4.PERF_PAGE.encode(),"text/html; charset=utf-8")
         if v4.route(self.path)=="/api/dashboard":
             return self.send(json.dumps(dashboard(),allow_nan=False).encode(),"application/json")
         if v4.route(self.path)=="/api/market-health":
