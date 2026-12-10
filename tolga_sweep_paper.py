@@ -1,4 +1,5 @@
-import os, json, time, math, threading, urllib.request, urllib.error, sys
+import os, json, time, math, threading, urllib.request, urllib.error, sys, re
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlsplit
 H=3600000
@@ -9,12 +10,47 @@ LOCK=threading.Lock()
 WAKE=threading.Event()
 STATE={"status":"starting","rows":[],"errors":{},"updated":0,"mode":"paper-watch-only"}
 def now():return int(time.time()*1000)
+CACHE={}
+BLOCK_UNTIL=0
+BLOCK_REASON=""
+class RateBlocked(Exception):pass
+def block_for(headers,body,code,at):
+    # Retry-After may be seconds or an HTTP date; Binance also reports a ban expiry in ms.
+    delays=[]
+    value=headers.get("Retry-After","")
+    try:delays.append(at+max(0,float(value))*1000)
+    except (ValueError,TypeError):
+        try:delays.append(parsedate_to_datetime(value).timestamp()*1000)
+        except (ValueError,TypeError,OverflowError):pass
+    m=re.search(r"banned until\s+(\d{10,13})",body,re.I)
+    if m:
+        n=int(m.group(1));delays.append(n if n>=10**12 else n*1000)
+    # Do not repeatedly probe an IP ban with no supplied expiry.
+    return int(max([at+(900000 if code==418 else 120000)] + delays)+5000)
 def bars(symbol):
-    url="https://fapi.binance.com/fapi/v1/klines?"+urlencode(dict(symbol=symbol,interval="1h",limit=1200))
-    with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"TolgaFuturesPaper/1.0"}),timeout=12) as r:
-        raw=json.load(r)
+    global BLOCK_UNTIL,BLOCK_REASON
+    if now()<BLOCK_UNTIL:raise RateBlocked(BLOCK_REASON)
+    old=CACHE.get(symbol,[])
+    cutoff=now()//H*H
+    limit=1200 if not old or cutoff-old[-1][0]>48*H else max(3,int((cutoff-old[-1][0])//H)+3)
+    url="https://fapi.binance.com/fapi/v1/klines?"+urlencode(dict(symbol=symbol,interval="1h",limit=limit))
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"TolgaFuturesPaper/1.0"}),timeout=12) as r:
+            raw=json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in (418,429):
+            body=e.read(4096).decode("utf-8","replace")
+            BLOCK_UNTIL=block_for(e.headers,body,e.code,now())
+            BLOCK_REASON="Binance HTTP "+str(e.code)+" — istekler durduruldu"
+            raise RateBlocked(BLOCK_REASON) from None
+        raise
     if not isinstance(raw,list):raise ValueError("Binance returned non-list")
-    return [(int(b[0]),*[float(x) for x in b[1:6]]) for b in raw]
+    fresh=[(int(b[0]),*[float(x) for x in b[1:6]]) for b in raw]
+    merged={b[0]:b for b in old}
+    merged.update({b[0]:b for b in fresh})
+    result=sorted(merged.values())[-1200:]
+    CACHE[symbol]=result
+    return result
 def evaluate(k,cutoff):
     k=[b for b in k if b[0]<=cutoff]
     if len(k)<300 or k[-1][0]!=cutoff or k[-2][0]!=cutoff-H or any(b[0]-a[0]!=H for a,b in zip(k,k[1:])):raise ValueError("Eksik veya eski mum")
@@ -56,25 +92,31 @@ def evaluate(k,cutoff):
 def scan():
     if not LOCK.acquire(False):return
     try:
+        if now()<BLOCK_UNTIL:
+            STATE.update(status="cooldown",rows=[],errors={"Binance":BLOCK_REASON},retry_at=BLOCK_UNTIL)
+            return
         cutoff=now()//H*H;rows=[];errors={}
         for s in COINS:
             try:
                 row=evaluate(bars(s),cutoff);row["symbol"]=s;rows.append(row)
+            except RateBlocked as e:
+                STATE.update(status="cooldown",rows=[],errors={"Binance":str(e)},updated=now(),retry_at=BLOCK_UNTIL,cutoff=cutoff)
+                return
             except Exception as e:errors[s]=str(e)[:160]
             time.sleep(.35)
         if now()//H*H!=cutoff:return
-        STATE.update(status="ok" if not errors else "partial" if rows else "error",rows=rows,errors=errors,updated=now(),cutoff=cutoff)
+        STATE.update(status="ok" if not errors else "partial" if rows else "error",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0)
     finally:LOCK.release()
 def worker():
     while True:
         scan()
-        WAKE.wait(60)
+        WAKE.wait(max(60,(BLOCK_UNTIL-now())/1000) if BLOCK_UNTIL>now() else 60)
         WAKE.clear()
 PAGE=r"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tolga Futures Sweep V1</title><style>
 body{background:#101722;color:#e8eef9;font:16px system-ui;margin:0;padding:20px;max-width:800px;margin:auto}h1{font-size:25px}section{background:#192536;border:1px solid #314359;padding:15px;border-radius:12px;margin:12px 0}small,p{color:#aebbd0}button{background:#d9e5f8;color:#102035;border:0;padding:12px 20px;border-radius:8px;font-weight:bold}pre{white-space:pre-wrap;font:14px system-ui}.warning{color:#f9c98c}</style>
 <h1>Tolga Futures · Sweep V1</h1><p class="warning">Deneysel canlı veri / kağıt izleme. Emir açmaz. Referans giriş geçmiş saat açılışıdır; gerçekleşmiş alım değildir.</p>
 <button id="scan">Şimdi Tara</button><p id="status">Veri yükleniyor</p><main id="rows"></main><p>ETH · AVAX · XRP | 1s / 4s | tek TP | ATR tamponlu SL | 60 sn yenileme. Geçmiş sonuçlar gerçek canlı getiri değildir.</p>
-<script>const fmt=x=>Number(x).toPrecision(7);async function load(){try{const r=await fetch('/api/status',{cache:'no-store'});const s=await r.json();document.getElementById('status').textContent='Durum: '+s.status+' | '+(s.updated?new Date(s.updated).toLocaleString('tr-TR'):'—')+' | '+JSON.stringify(s.errors);const root=document.getElementById('rows');root.replaceChildren();for(const x of s.rows){const a=document.createElement('section'),h=document.createElement('strong'),p=document.createElement('pre');h.textContent=x.symbol+' · '+({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[x.regime]);p.textContent='Fiyat: '+fmt(x.price)+' | Hacim: '+x.volume_ratio.toFixed(2)+'x\n'+({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans',REFERENCE_ONLY:'Geç giriş — referans',LEVEL_TOUCHED:'TP/SL seviyesi görüldü — takip dışı'}[x.status]);if(x.side)p.textContent+='\n'+x.side+' | Giriş ref: '+fmt(x.entry)+'\nSL: '+fmt(x.sl)+' | TP: '+fmt(x.tp)+' | R/R: '+x.rr.toFixed(2);a.append(h,p);root.append(a)}}catch(e){document.getElementById('status').textContent='Veri hatası: '+e.message}}document.getElementById('scan').onclick=async()=>{await fetch('/api/scan',{method:'POST'});setTimeout(load,2000)};load();setInterval(load,5000);</script></html>"""
+<script>const fmt=x=>Number(x).toPrecision(7);async function load(){try{const r=await fetch('/api/status',{cache:'no-store'});const s=await r.json();document.getElementById('status').textContent='Durum: '+s.status+' | '+(s.updated?new Date(s.updated).toLocaleString('tr-TR'):'—')+' | '+JSON.stringify(s.errors)+(s.retry_at?' | Sonraki izinli deneme: '+new Date(s.retry_at).toLocaleString('tr-TR'):'');document.getElementById('scan').disabled=!!(s.retry_at&&Date.now()<s.retry_at);const root=document.getElementById('rows');root.replaceChildren();for(const x of s.rows){const a=document.createElement('section'),h=document.createElement('strong'),p=document.createElement('pre');h.textContent=x.symbol+' · '+({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[x.regime]);p.textContent='Fiyat: '+fmt(x.price)+' | Hacim: '+x.volume_ratio.toFixed(2)+'x\n'+({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans',REFERENCE_ONLY:'Geç giriş — referans',LEVEL_TOUCHED:'TP/SL seviyesi görüldü — takip dışı'}[x.status]);if(x.side)p.textContent+='\n'+x.side+' | Giriş ref: '+fmt(x.entry)+'\nSL: '+fmt(x.sl)+' | TP: '+fmt(x.tp)+' | R/R: '+x.rr.toFixed(2);a.append(h,p);root.append(a)}}catch(e){document.getElementById('status').textContent='Veri hatası: '+e.message}}document.getElementById('scan').onclick=async()=>{await fetch('/api/scan',{method:'POST'});setTimeout(load,2000)};load();setInterval(load,5000);</script></html>"""
 class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,kind):
         self.send_response(code);self.send_header("Content-Type",kind);self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(body.encode())
@@ -88,8 +130,8 @@ class Handler(BaseHTTPRequestHandler):
         else:self.send(404,"not found","text/plain")
     def do_POST(self):
         if urlsplit(self.path).path=="/api/scan":
-            if now()-STATE.get("updated",0)>15000:WAKE.set()
-            self.send(202,json.dumps({"message":"Tarama talebi alındı; 15 saniye sınırı uygulanır"}),"application/json")
+            if now()>=BLOCK_UNTIL and now()-STATE.get("updated",0)>60000:WAKE.set()
+            self.send(202,json.dumps({"message":"Tarama talebi alındı; 60 saniye sınırı ve Binance bekleme süresi uygulanır"}),"application/json")
         else:self.send(404,"not found","text/plain")
 def self_test():
     cutoff=400*H
@@ -98,6 +140,8 @@ def self_test():
     try:evaluate(k[:-1],cutoff)
     except ValueError:pass
     else:raise AssertionError("stale feed accepted")
+    assert block_for({"Retry-After":"3600"},"",418,1000)>=3601000
+    assert block_for({},"IP banned until 1900000000000",418,1000)>=1900000000000
     print("self-test passed")
 if __name__=="__main__":
     if "--self-test" in sys.argv:self_test()
