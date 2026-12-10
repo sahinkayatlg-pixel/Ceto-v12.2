@@ -1,0 +1,82 @@
+{
+  "period": "2026-11-10 to 2026-12-10 UTC, final 24h reserved for exit",
+  "bars": 41184,
+  "all": {
+    "n": 89,
+    "w": 34,
+    "win": 38.20224719101124,
+    "meanNet": -0.08564268671540858,
+    "meanR": -0.15697024049934633
+  },
+  "regimes": [
+    {
+      "reg": 1,
+      "n": 2,
+      "w": 1,
+      "win": 50,
+      "meanNet": -0.2502204863899691,
+      "meanR": 0.08938872712409163
+    },
+    {
+      "reg": 0,
+      "n": 39,
+      "w": 14,
+      "win": 35.8974358974359,
+      "meanNet": -0.18504718512481166,
+      "meanR": -0.3263104487277255
+    },
+    {
+      "reg": -1,
+      "n": 48,
+      "w": 19,
+      "win": 39.583333333333336,
+      "meanNet": 0.0019808765620047317,
+      "meanR": -0.029646278298098128
+    }
+  ],
+  "groups": [
+    {
+      "rel": "parallel",
+      "n": 82,
+      "w": 31,
+      "win": 37.80487804878049,
+      "meanNet": -0.10642274577201999,
+      "meanR": -0.16207194514505963
+    },
+    {
+      "rel": "mixed",
+      "n": 5,
+      "w": 2,
+      "win": 40,
+      "meanNet": 0.21988465787931197,
+      "meanR": -0.10310511529266544
+    },
+    {
+      "rel": "divergent",
+      "n": 2,
+      "w": 1,
+      "win": 50,
+      "meanNet": 0.002521373118857329,
+      "meanR": -0.08246316304180479
+    },
+    {
+      "rel": "inverse",
+      "n": 0,
+      "w": 0,
+      "win": null,
+      "meanNet": null,
+      "meanR": null
+    }
+  ],
+  "portfolio": {
+    "n": 85,
+    "w": 34,
+    "win": 40,
+    "meanNet": -0.007491650038337137,
+    "meanR": -0.11728247060541877,
+    "returnPct": -1.1085374019896066,
+    "closedDrawdown": 6.413358207196457
+  },
+  "alerts": 247,
+  "limits": "Exploratory reused month, 10 preselected coins, warmup 9 days, fee/slippage included; funding excluded; same-candle ambiguity stop-first; alerts counted per bar, not deduplicated; no OI historical filter; no real orders."
+}
