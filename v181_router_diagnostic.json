@@ -1,0 +1,172 @@
+{
+  "out": [
+    {
+      "reg": 1,
+      "name": "trend-flow",
+      "train": {
+        "n": 2,
+        "w": 1,
+        "win": 50,
+        "meanR": 0.2878778831733641,
+        "meanNet": 0.6191434589841085
+      },
+      "hold": {
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanR": null,
+        "meanNet": null
+      }
+    },
+    {
+      "reg": 1,
+      "name": "trend-volume",
+      "train": {
+        "n": 6,
+        "w": 3,
+        "win": 50,
+        "meanR": 0.06364026437780029,
+        "meanNet": 0.055612005568012594
+      },
+      "hold": {
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanR": null,
+        "meanNet": null
+      }
+    },
+    {
+      "reg": 1,
+      "name": "trend-balanced",
+      "train": {
+        "n": 5,
+        "w": 2,
+        "win": 40,
+        "meanR": -0.12998880605314506,
+        "meanNet": -0.2396758703698846
+      },
+      "hold": {
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanR": null,
+        "meanNet": null
+      }
+    },
+    {
+      "reg": 0,
+      "name": "range-absorb",
+      "train": {
+        "n": 17,
+        "w": 8,
+        "win": 47.05882352941177,
+        "meanR": -0.07571883824297702,
+        "meanNet": 0.10405246779578906
+      },
+      "hold": {
+        "n": 5,
+        "w": 2,
+        "win": 40,
+        "meanR": -0.3452475085693899,
+        "meanNet": -0.26747098804752817
+      }
+    },
+    {
+      "reg": 0,
+      "name": "range-reclaim",
+      "train": {
+        "n": 13,
+        "w": 4,
+        "win": 30.76923076923077,
+        "meanR": -0.39403705937777317,
+        "meanNet": -0.5312117390448232
+      },
+      "hold": {
+        "n": 7,
+        "w": 1,
+        "win": 14.285714285714286,
+        "meanR": -0.7516110568612687,
+        "meanNet": -0.8631458868674333
+      }
+    },
+    {
+      "reg": 0,
+      "name": "range-volume",
+      "train": {
+        "n": 10,
+        "w": 5,
+        "win": 50,
+        "meanR": -0.024306552299448426,
+        "meanNet": 0.1150548425771137
+      },
+      "hold": {
+        "n": 1,
+        "w": 1,
+        "win": 100,
+        "meanR": 0.6345960889523393,
+        "meanNet": 0.5952935132670416
+      }
+    },
+    {
+      "reg": -1,
+      "name": "trend-flow",
+      "train": {
+        "n": 8,
+        "w": 3,
+        "win": 37.5,
+        "meanR": -0.1141504453682223,
+        "meanNet": 0.13079045082732588
+      },
+      "hold": {
+        "n": 8,
+        "w": 7,
+        "win": 87.5,
+        "meanR": 0.9837752345880851,
+        "meanNet": 1.6318962776014052
+      }
+    },
+    {
+      "reg": -1,
+      "name": "trend-volume",
+      "train": {
+        "n": 10,
+        "w": 3,
+        "win": 30,
+        "meanR": -0.4555838964300268,
+        "meanNet": -0.5170099603332474
+      },
+      "hold": {
+        "n": 17,
+        "w": 10,
+        "win": 58.8235294117647,
+        "meanR": 0.377478336399239,
+        "meanNet": 0.8442190622173653
+      }
+    },
+    {
+      "reg": -1,
+      "name": "trend-balanced",
+      "train": {
+        "n": 24,
+        "w": 7,
+        "win": 29.166666666666668,
+        "meanR": -0.3644632257565336,
+        "meanNet": -0.24467984196569081
+      },
+      "hold": {
+        "n": 17,
+        "w": 9,
+        "win": 52.94117647058823,
+        "meanR": 0.15446712664532772,
+        "meanNet": 0.3897952456440277
+      }
+    }
+  ],
+  "selected": [
+    null,
+    null,
+    null
+  ],
+  "limits": "Exploratory subset of prior trades; no rerun or independent period. No router qualified under training gate."
+}
