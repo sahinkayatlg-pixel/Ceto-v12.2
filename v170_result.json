@@ -1,0 +1,379 @@
+{
+  "period": [
+    "2026-09-10T00:00:00.000Z",
+    "2026-12-10T00:00:00.000Z"
+  ],
+  "split": "2026-11-10T00:00:00.000Z",
+  "candles": 96096,
+  "result": {
+    "picks": [
+      {
+        "reg": 1,
+        "pick": null
+      },
+      {
+        "reg": 0,
+        "pick": null
+      },
+      {
+        "reg": -1,
+        "pick": null
+      }
+    ],
+    "hold": {
+      "n": 0,
+      "w": 0,
+      "win": null,
+      "meanNet": null
+    },
+    "portfolio": {
+      "n": 0,
+      "w": 0,
+      "win": null,
+      "meanNet": null,
+      "ret": 0,
+      "ddClosed": 0,
+      "daysWithSignals": 0,
+      "avgDaily": 0
+    },
+    "groups": {
+      "parallel": {
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanNet": null
+      },
+      "mixed": {
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanNet": null
+      },
+      "divergent": {
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanNet": null
+      }
+    },
+    "regimes": [
+      {
+        "reg": 1,
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanNet": null
+      },
+      {
+        "reg": 0,
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanNet": null
+      },
+      {
+        "reg": -1,
+        "n": 0,
+        "w": 0,
+        "win": null,
+        "meanNet": null
+      }
+    ],
+    "alerts": 178,
+    "coins": [
+      "NEARUSDT",
+      "AVAXUSDT",
+      "XRPUSDT",
+      "SUIUSDT",
+      "SOLUSDT",
+      "BNBUSDT",
+      "TRXUSDT",
+      "LINKUSDT",
+      "ETHUSDT",
+      "DOGEUSDT"
+    ]
+  },
+  "diagnostic": [
+    {
+      "config": "strict",
+      "train": {
+        "n": 28,
+        "w": 9,
+        "win": 32.142857142857146,
+        "meanNet": -0.31476001954810945,
+        "avgRR": -0.2514612114032851
+      },
+      "hold": {
+        "n": 19,
+        "w": 6,
+        "win": 31.57894736842105,
+        "meanNet": -0.5646688591211505,
+        "avgRR": -0.3494710462410115
+      },
+      "regimes": [
+        {
+          "reg": 1,
+          "train": {
+            "n": 8,
+            "w": 3,
+            "win": 37.5,
+            "meanNet": -0.522347529713486,
+            "avgRR": -0.17599262547230632
+          },
+          "hold": {
+            "n": 2,
+            "w": 0,
+            "win": 0,
+            "meanNet": -3.049668154761912,
+            "avgRR": -0.9993345991035762
+          }
+        },
+        {
+          "reg": 0,
+          "train": {
+            "n": 9,
+            "w": 2,
+            "win": 22.22222222222222,
+            "meanNet": -0.5672224177656341,
+            "avgRR": -0.5724260841681983
+          },
+          "hold": {
+            "n": 3,
+            "w": 1,
+            "win": 33.333333333333336,
+            "meanNet": -0.16748968444038081,
+            "avgRR": -0.255530359034643
+          }
+        },
+        {
+          "reg": -1,
+          "train": {
+            "n": 11,
+            "w": 4,
+            "win": 36.36363636363637,
+            "meanNet": 0.04277285911377531,
+            "avgRR": -0.04373983254543168
+          },
+          "hold": {
+            "n": 14,
+            "w": 5,
+            "win": 35.714285714285715,
+            "meanNet": -0.2947787828897783,
+            "avgRR": -0.2767635430905813
+          }
+        }
+      ]
+    },
+    {
+      "config": "balanced",
+      "train": {
+        "n": 139,
+        "w": 45,
+        "win": 32.37410071942446,
+        "meanNet": -0.3842784102669018,
+        "avgRR": -0.31798649558016456
+      },
+      "hold": {
+        "n": 82,
+        "w": 36,
+        "win": 43.90243902439025,
+        "meanNet": -0.10129880443357615,
+        "avgRR": -0.040702168441394085
+      },
+      "regimes": [
+        {
+          "reg": 1,
+          "train": {
+            "n": 39,
+            "w": 9,
+            "win": 23.076923076923077,
+            "meanNet": -0.6729335007839565,
+            "avgRR": -0.4785166666007487
+          },
+          "hold": {
+            "n": 4,
+            "w": 0,
+            "win": 0,
+            "meanNet": -1.9435037235872945,
+            "avgRR": -0.9993776837614572
+          }
+        },
+        {
+          "reg": 0,
+          "train": {
+            "n": 36,
+            "w": 15,
+            "win": 41.666666666666664,
+            "meanNet": -0.18166518095769682,
+            "avgRR": -0.1906205857888395
+          },
+          "hold": {
+            "n": 20,
+            "w": 8,
+            "win": 40,
+            "meanNet": -0.2985232999572993,
+            "avgRR": -0.21373475445256668
+          }
+        },
+        {
+          "reg": -1,
+          "train": {
+            "n": 64,
+            "w": 21,
+            "win": 32.8125,
+            "meanNet": -0.32234915596949915,
+            "avgRR": -0.29180674687211644
+          },
+          "hold": {
+            "n": 58,
+            "w": 28,
+            "win": 48.275862068965516,
+            "meanNet": 0.09375825741279181,
+            "avgRR": 0.08507979330866985
+          }
+        }
+      ]
+    },
+    {
+      "config": "reversal",
+      "train": {
+        "n": 141,
+        "w": 46,
+        "win": 32.6241134751773,
+        "meanNet": -0.43406047532149555,
+        "avgRR": -0.35584070734743406
+      },
+      "hold": {
+        "n": 89,
+        "w": 35,
+        "win": 39.325842696629216,
+        "meanNet": -0.2635536865314014,
+        "avgRR": -0.21247038780338828
+      },
+      "regimes": [
+        {
+          "reg": 1,
+          "train": {
+            "n": 35,
+            "w": 7,
+            "win": 20,
+            "meanNet": -0.938645610425248,
+            "avgRR": -0.5794148448171362
+          },
+          "hold": {
+            "n": 3,
+            "w": 0,
+            "win": 0,
+            "meanNet": -2.2627254633710425,
+            "avgRR": -0.9993704623308975
+          }
+        },
+        {
+          "reg": 0,
+          "train": {
+            "n": 53,
+            "w": 23,
+            "win": 43.39622641509434,
+            "meanNet": -0.18493022798518527,
+            "avgRR": -0.20195703639147794
+          },
+          "hold": {
+            "n": 22,
+            "w": 8,
+            "win": 36.36363636363637,
+            "meanNet": -0.3885382663589769,
+            "avgRR": -0.3586002562345011
+          }
+        },
+        {
+          "reg": -1,
+          "train": {
+            "n": 53,
+            "w": 16,
+            "win": 30.18867924528302,
+            "meanNet": -0.34997412400438443,
+            "avgRR": -0.3620810799743409
+          },
+          "hold": {
+            "n": 64,
+            "w": 27,
+            "win": 42.1875,
+            "meanNet": -0.12687906017631387,
+            "avgRR": -0.12535230453671634
+          }
+        }
+      ]
+    },
+    {
+      "config": "volume",
+      "train": {
+        "n": 39,
+        "w": 11,
+        "win": 28.205128205128204,
+        "meanNet": -0.6218258605850394,
+        "avgRR": -0.4125987296046435
+      },
+      "hold": {
+        "n": 30,
+        "w": 18,
+        "win": 60,
+        "meanNet": 0.7212911162968827,
+        "avgRR": 0.39212999441369456
+      },
+      "regimes": [
+        {
+          "reg": 1,
+          "train": {
+            "n": 9,
+            "w": 3,
+            "win": 33.333333333333336,
+            "meanNet": -0.6580049159397439,
+            "avgRR": -0.290697529444251
+          },
+          "hold": {
+            "n": 2,
+            "w": 0,
+            "win": 0,
+            "meanNet": -3.049668154761912,
+            "avgRR": -0.9993345991035762
+          }
+        },
+        {
+          "reg": 0,
+          "train": {
+            "n": 11,
+            "w": 4,
+            "win": 36.36363636363637,
+            "meanNet": -0.7348535190430063,
+            "avgRR": -0.32416702813829973
+          },
+          "hold": {
+            "n": 2,
+            "w": 2,
+            "win": 100,
+            "meanNet": 0.6122353726230351,
+            "avgRR": 0.7084617915564004
+          }
+        },
+        {
+          "reg": -1,
+          "train": {
+            "n": 19,
+            "w": 4,
+            "win": 21.05263157894737,
+            "meanNet": -0.5392513478887246,
+            "avgRR": -0.5215387042137654
+          },
+          "hold": {
+            "n": 26,
+            "w": 16,
+            "win": 61.53846153846154,
+            "meanNet": 1.0197538097378553,
+            "avgRR": 0.47483251721173797
+          }
+        }
+      ]
+    }
+  ],
+  "limits": "Exploratory reuse of previously observed calendar period and coin universe. 15m stop-first on ambiguous bars; no funding; quote volume/trade count/taker imbalance proxy, no live alert deployment. 4h and 1h confirmed pivots; actual 15m bar execution with next open approximation. No new deployment. Portfolio 0 trades because training gate rejected all candidates; 0 is not evidence of safety or profitability."
+}
