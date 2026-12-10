@@ -1,0 +1,212 @@
+{
+  "source": "Binance USD-M Futures 1h klines",
+  "start": "2026-09-10T00:00:00.000Z",
+  "split": "2026-11-10T00:00:00.000Z",
+  "end": "2026-12-10T09:00:00.000Z",
+  "candles": 28509,
+  "results": {
+    "picks": [
+      {
+        "reg": "UP",
+        "config": {
+          "v": 1.05,
+          "rr": 0.9,
+          "mode": "pullback"
+        },
+        "train": {
+          "n": 18,
+          "w": 11,
+          "net": 3.220841000571351
+        },
+        "hold": {
+          "n": 0,
+          "w": 0,
+          "net": 0,
+          "gain": 0,
+          "loss": 0
+        }
+      },
+      {
+        "reg": "DOWN",
+        "config": {
+          "v": 1.05,
+          "rr": 0.9,
+          "mode": "pullback"
+        },
+        "train": {
+          "n": 15,
+          "w": 5,
+          "net": -0.8723805725067207
+        },
+        "hold": {
+          "n": 45,
+          "w": 17,
+          "net": -5.279694604252277,
+          "gain": 7.5066152739878955,
+          "loss": -12.786309878240171
+        }
+      },
+      {
+        "reg": "RANGE",
+        "config": {
+          "v": 0.8,
+          "rr": 0.8,
+          "mode": "sweep"
+        },
+        "train": {
+          "n": 75,
+          "w": 29,
+          "net": 3.792249210144573
+        },
+        "hold": {
+          "n": 31,
+          "w": 13,
+          "net": 1.3521715835720634,
+          "gain": 7.190974553034854,
+          "loss": -5.83880296946279
+        }
+      }
+    ],
+    "selected": [
+      {
+        "symbol": "NEARUSDT",
+        "correlation": 0.5584581911760865,
+        "volume": 27793523.611172874,
+        "n": 9,
+        "w": 5,
+        "net": 4.661110761420714,
+        "gain": 6.132605624984559,
+        "loss": -1.4714948635638458
+      },
+      {
+        "symbol": "AVAXUSDT",
+        "correlation": 0.6670978891177709,
+        "volume": 7002634.0582950795,
+        "n": 12,
+        "w": 7,
+        "net": 3.2579572809349457,
+        "gain": 4.981398830329646,
+        "loss": -1.7234415493947015
+      },
+      {
+        "symbol": "XRPUSDT",
+        "correlation": 0.8040926755226534,
+        "volume": 38546373.46297943,
+        "n": 6,
+        "w": 4,
+        "net": 1.6521811169057727,
+        "gain": 2.2184790548524007,
+        "loss": -0.5662979379466276
+      },
+      {
+        "symbol": "SUIUSDT",
+        "correlation": 0.7158211683941367,
+        "volume": 12961952.106564738,
+        "n": 9,
+        "w": 4,
+        "net": 0.9676525227157555,
+        "gain": 2.5180474835225946,
+        "loss": -1.5503949608068395
+      },
+      {
+        "symbol": "SOLUSDT",
+        "correlation": 0.8506809623175267,
+        "volume": 74205248.55622193,
+        "n": 11,
+        "w": 6,
+        "net": 0.03411754536704109,
+        "gain": 1.5794922214704512,
+        "loss": -1.54537467610341
+      },
+      {
+        "symbol": "BNBUSDT",
+        "correlation": 0.8030817527728823,
+        "volume": 14962184.29434263,
+        "n": 5,
+        "w": 2,
+        "net": -0.0005144696379024705,
+        "gain": 0.5838482941557301,
+        "loss": -0.5843627637936326
+      },
+      {
+        "symbol": "TRXUSDT",
+        "correlation": 0.2668720799670601,
+        "volume": 2181986.9655328,
+        "n": 9,
+        "w": 3,
+        "net": -0.3265618640789364,
+        "gain": 0.3015289138993099,
+        "loss": -0.6280907779782463
+      },
+      {
+        "symbol": "LINKUSDT",
+        "correlation": 0.7549281535618304,
+        "volume": 6784230.632433503,
+        "n": 6,
+        "w": 2,
+        "net": -0.37612703674402137,
+        "gain": 1.0276877675760787,
+        "loss": -1.4038148043201
+      },
+      {
+        "symbol": "ETHUSDT",
+        "correlation": 0.8861716236289832,
+        "volume": 342330792.40709764,
+        "n": 11,
+        "w": 4,
+        "net": -0.6412725263016785,
+        "gain": 0.9210595546046676,
+        "loss": -1.5623320809063461
+      },
+      {
+        "symbol": "DOGEUSDT",
+        "correlation": 0.8031372463218402,
+        "volume": 17458336.052477207,
+        "n": 10,
+        "w": 3,
+        "net": -0.8331959148830257,
+        "gain": 1.4250855935598357,
+        "loss": -2.2582815084428614
+      }
+    ],
+    "hold": {
+      "n": 76,
+      "w": 30,
+      "net": -3.9275230206802134,
+      "gain": 14.69758982702275,
+      "loss": -18.62511284770296
+    },
+    "groups": {
+      "parallel": {
+        "n": 67,
+        "w": 26,
+        "net": -4.18573464614369,
+        "gain": 13.113436561490417,
+        "loss": -17.299171207634107
+      },
+      "divergent": {
+        "n": 3,
+        "w": 1,
+        "net": 0.04110971118732342,
+        "gain": 0.3371351562500036,
+        "loss": -0.29602544506268025
+      },
+      "mixed": {
+        "n": 6,
+        "w": 3,
+        "net": 0.21710191427615388,
+        "gain": 1.2470181092823296,
+        "loss": -1.0299161950061757
+      },
+      "spike": {
+        "n": 20,
+        "w": 6,
+        "net": -3.162275814725498,
+        "gain": 2.9494580466123503,
+        "loss": -6.111733861337848
+      }
+    },
+    "equalSleeveReturn": -0.39275230206802136
+  },
+  "limits": "Exploratory second revision after first holdout was observed, not a new independent validation. 12 preselected altcoins, not full universe. 1h entry proxy, not 15m. No funding. 0.05% fees and 0.02% slippage per leg; stop first if ambiguous. Per-coin independent fixed risk sleeves, not exact joint portfolio. BTC correlation rolling 72h; quote volume spike is not actual net capital inflow. No live changes."
+}
