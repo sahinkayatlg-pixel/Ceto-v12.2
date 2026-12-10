@@ -6,6 +6,7 @@ COINS=("ETHUSDT","AVAXUSDT","XRPUSDT")
 FEE=.0005
 SLIP=.0003
 LOCK=threading.Lock()
+WAKE=threading.Event()
 STATE={"status":"starting","rows":[],"errors":{},"updated":0,"mode":"paper-watch-only"}
 def now():return int(time.time()*1000)
 def bars(symbol):
@@ -67,8 +68,9 @@ def scan():
 def worker():
     while True:
         scan()
-        time.sleep(60)
-PAGE="""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tolga Futures Sweep V1</title><style>
+        WAKE.wait(60)
+        WAKE.clear()
+PAGE=r"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tolga Futures Sweep V1</title><style>
 body{background:#101722;color:#e8eef9;font:16px system-ui;margin:0;padding:20px;max-width:800px;margin:auto}h1{font-size:25px}section{background:#192536;border:1px solid #314359;padding:15px;border-radius:12px;margin:12px 0}small,p{color:#aebbd0}button{background:#d9e5f8;color:#102035;border:0;padding:12px 20px;border-radius:8px;font-weight:bold}pre{white-space:pre-wrap;font:14px system-ui}.warning{color:#f9c98c}</style>
 <h1>Tolga Futures · Sweep V1</h1><p class="warning">Deneysel canlı veri / kağıt izleme. Emir açmaz. Referans giriş geçmiş saat açılışıdır; gerçekleşmiş alım değildir.</p>
 <button id="scan">Şimdi Tara</button><p id="status">Veri yükleniyor</p><main id="rows"></main><p>ETH · AVAX · XRP | 1s / 4s | tek TP | ATR tamponlu SL | 60 sn yenileme. Geçmiş sonuçlar gerçek canlı getiri değildir.</p>
@@ -83,8 +85,8 @@ class Handler(BaseHTTPRequestHandler):
         else:self.send(404,"not found","text/plain")
     def do_POST(self):
         if self.path=="/api/scan":
-            # Do not spawn workers on manual requests; the collector scans every minute.
-            self.send(202,json.dumps({"message":"Otomatik tarama en geç 60 saniyede yenilenir"}),"application/json")
+            if now()-STATE.get("updated",0)>15000:WAKE.set()
+            self.send(202,json.dumps({"message":"Tarama talebi alındı; 15 saniye sınırı uygulanır"}),"application/json")
         else:self.send(404,"not found","text/plain")
 def self_test():
     cutoff=400*H
