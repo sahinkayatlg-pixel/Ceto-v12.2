@@ -1,6 +1,6 @@
 import os, json, time, math, threading, urllib.request, urllib.error, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 H=3600000
 COINS=("ETHUSDT","AVAXUSDT","XRPUSDT")
 FEE=.0005
@@ -78,13 +78,16 @@ body{background:#101722;color:#e8eef9;font:16px system-ui;margin:0;padding:20px;
 class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,kind):
         self.send_response(code);self.send_header("Content-Type",kind);self.send_header("Cache-Control","no-store");self.end_headers();self.wfile.write(body.encode())
+    def do_HEAD(self):
+        self.send_response(200 if urlsplit(self.path).path in ("/","/health","/api/status") else 404)
+        self.end_headers()
     def do_GET(self):
-        if self.path=="/health":self.send(200,"ok","text/plain")
-        elif self.path=="/api/status":self.send(200,json.dumps(dict(STATE),allow_nan=False),"application/json")
-        elif self.path=="/":self.send(200,PAGE,"text/html; charset=utf-8")
+        if urlsplit(self.path).path=="/health":self.send(200,"ok","text/plain")
+        elif urlsplit(self.path).path=="/api/status":self.send(200,json.dumps(dict(STATE),allow_nan=False),"application/json")
+        elif urlsplit(self.path).path=="/":self.send(200,PAGE,"text/html; charset=utf-8")
         else:self.send(404,"not found","text/plain")
     def do_POST(self):
-        if self.path=="/api/scan":
+        if urlsplit(self.path).path=="/api/scan":
             if now()-STATE.get("updated",0)>15000:WAKE.set()
             self.send(202,json.dumps({"message":"Tarama talebi alındı; 15 saniye sınırı uygulanır"}),"application/json")
         else:self.send(404,"not found","text/plain")
