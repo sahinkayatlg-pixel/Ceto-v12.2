@@ -5,7 +5,12 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlsplit
 H=3600000
-COINS=("ETHUSDT","AVAXUSDT","XRPUSDT")
+TESTED=("ETHUSDT","AVAXUSDT","XRPUSDT")
+UNIVERSE=json.loads(Path(__file__).with_name("sweep_universe.json").read_text())
+COINS=tuple(dict.fromkeys([*TESTED,*UNIVERSE["symbols"]]))
+GROUPS=[COINS[i:i+70] for i in range(0,len(COINS),70)]
+WS_BLOCK_UNTIL=0
+WS_CONNECT_LOCK=threading.Lock()
 FEE=.0005
 SLIP=.0003
 LOCK=threading.Lock()
@@ -34,7 +39,8 @@ LIVE={}
 STREAM_ERROR="Bağlantı başlatılıyor"
 STREAM_AT=0
 DB=os.getenv("SWEEP_DB","data/sweep_stream.sqlite")
-WS_URL="/market/stream?streams="+"/".join(x.lower()+"@kline_1h" for x in COINS)
+STREAM_ERRORS={}
+UNIVERSE_SET=set(COINS)
 def database():
     Path(DB).parent.mkdir(parents=True,exist_ok=True)
     return sqlite3.connect(DB,timeout=15)
@@ -86,17 +92,22 @@ def repair(symbol):
     if not isinstance(raw,list):raise ValueError("REST response invalid")
     merge_closed(symbol,[(int(b[0]),*[float(x) for x in b[1:6]]) for b in raw if int(b[6])<cutoff])
 def repair_worker():
+    # One shared REST queue, at most one request every five seconds.
+    # Never make REST requests during an active Binance restriction.
+    cursor=0
     while True:
-        if now()>=BLOCK_UNTIL:
-            for symbol in COINS:
-                try:repair(symbol)
-                except Exception as e:print("repair",symbol,str(e)[:160],flush=True)
-                if now()<BLOCK_UNTIL:break
-                time.sleep(1)
-        time.sleep(900)
+        if now()<BLOCK_UNTIL:
+            time.sleep(min(300,max(5,(BLOCK_UNTIL-now())/1000)))
+            continue
+        symbol=COINS[cursor%len(COINS)]
+        cursor+=1
+        try:repair(symbol)
+        except Exception as e:print("repair",symbol,str(e)[:160],flush=True)
+        time.sleep(5)
 class StreamRejected(Exception):
     def __init__(self,status,headers):self.status=status;self.headers=headers;super().__init__("WebSocket HTTP "+str(status))
-def connect_stream():
+def connect_stream(group):
+    WS_URL="/market/stream?streams="+"/".join(x.lower()+"@kline_1h" for x in group)
     host="fstream.binance.com"
     raw=socket.create_connection((host,443),timeout=20)
     sock=ssl.create_default_context().wrap_socket(raw,server_hostname=host)
@@ -143,7 +154,7 @@ def receive_event(payload):
     data=data.get("data",data)
     if data.get("e")!="kline":return False
     k=data["k"];symbol=k.get("s",data.get("s"));stamp=int(data["E"])
-    if symbol not in COINS or k.get("i")!="1h" or abs(now()-stamp)>120000:return False
+    if symbol not in UNIVERSE_SET or k.get("i")!="1h" or abs(now()-stamp)>120000:return False
     t=int(k["t"])
     if t%H or int(k["T"])!=t+H-1:return False
     bar=(t,float(k["o"]),float(k["h"]),float(k["l"]),float(k["c"]),float(k["v"]))
@@ -156,15 +167,19 @@ def receive_event(payload):
             if not prev or stamp>=prev[0]:LIVE[symbol]=(stamp,bar)
         STREAM_AT=now()
     return True
-def stream_worker():
-    global STREAM_ERROR
+def stream_worker(index,group):
+    global WS_BLOCK_UNTIL
     delay=5
+    time.sleep(index*3)
     while True:
         sock=reader=None
         try:
-            sock,reader=connect_stream()
-            STREAM_ERROR=""
-            print("Binance market WebSocket handshake OK",flush=True)
+            with WS_CONNECT_LOCK:
+                if now()<WS_BLOCK_UNTIL:raise RuntimeError("WebSocket bağlantı beklemesi")
+                sock,reader=connect_stream(group)
+                time.sleep(1)
+            STREAM_ERRORS.pop(index,None)
+            print("Binance WebSocket group",index+1,"handshake OK",flush=True)
             chunks=[];fragmented=False
             while True:
                 fin,op,payload=read_frame(reader)
@@ -179,13 +194,14 @@ def stream_worker():
                     if receive_event(b"".join(chunks)):delay=5
                     chunks=[]
         except StreamRejected as e:
-            STREAM_ERROR=str(e)
+            STREAM_ERRORS[index]=str(e)
             if e.status in (418,429,403,451):
                 until=block_for({"Retry-After":e.headers.get("retry-after","")},"",418,now())
+                WS_BLOCK_UNTIL=max(WS_BLOCK_UNTIL,until)
                 delay=max(delay,900,(until-now())/1000)
             else:delay=max(delay,30)
         except Exception as e:
-            STREAM_ERROR=str(e)[:160]
+            STREAM_ERRORS[index]=str(e)[:160]
         finally:
             if reader:
                 try:reader.close()
@@ -193,9 +209,10 @@ def stream_worker():
             if sock:
                 try:sock.close()
                 except Exception:pass
-            with FEED_LOCK:LIVE.clear()
-        print("WebSocket reconnect:",STREAM_ERROR,"delay",round(delay),flush=True)
-        time.sleep(delay)
+            with FEED_LOCK:
+                for symbol in group:LIVE.pop(symbol,None)
+        print("WebSocket group",index+1,"reconnect:",STREAM_ERRORS.get(index,""),"delay",round(delay),flush=True)
+        time.sleep(max(delay,(WS_BLOCK_UNTIL-now())/1000))
         delay=min(900,max(5,delay*2))
 def evaluate(k,cutoff):
     k=[b for b in k if b[0]<=cutoff]
@@ -238,47 +255,52 @@ def evaluate(k,cutoff):
 def scan():
     if not LOCK.acquire(False):return
     try:
-        cutoff=now()//H*H;rows=[];errors={}
+        cutoff=now()//H*H;rows=[];errors={};stream_count=0
         for symbol in COINS:
+            with FEED_LOCK:
+                stamp,live=LIVE.get(symbol,(0,None))
+                hist=[x for x in CACHE.get(symbol,[]) if x[0]<cutoff]
+            if not live or now()-stamp>30000 or live[0]!=cutoff:continue
+            stream_count+=1
+            tail=[]
+            for item in reversed(hist):
+                if tail and tail[-1][0]-item[0]!=H:break
+                tail.append(item)
+            if len(tail)<299 or tail[0][0]!=cutoff-H:continue
             try:
-                with FEED_LOCK:
-                    stamp,live=LIVE.get(symbol,(0,None))
-                    hist=[x for x in CACHE.get(symbol,[]) if x[0]<cutoff]
-                if not live or now()-stamp>30000 or live[0]!=cutoff:raise ValueError("WebSocket güncel mum bekleniyor")
-                # Only contiguous confirmed bars before the current, updating hour.
-                tail=[]
-                for item in reversed(hist):
-                    if tail and tail[-1][0]-item[0]!=H:break
-                    tail.append(item)
                 row=evaluate(list(reversed(tail))+[live],cutoff)
-                row["symbol"]=symbol;rows.append(row)
-            except Exception as e:errors[symbol]=str(e)[:160]
+                row.update(symbol=symbol,tested=symbol in TESTED)
+                if symbol not in TESTED and row["status"]=="NEW_REFERENCE":row["status"]="DISCOVERY"
+                rows.append(row)
+            except Exception as e:
+                if len(errors)<10:errors[symbol]=str(e)[:160]
         if now()//H*H!=cutoff:return
-        if not rows and STREAM_ERROR:errors["WebSocket"]=STREAM_ERROR
-        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if rows else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket",stream_at=STREAM_AT)
+        errors.update({"WS "+str(k+1):v for k,v in list(STREAM_ERRORS.copy().items())})
+        rows.sort(key=lambda x:(x["status"] not in ("NEW_REFERENCE","DISCOVERY"),not x["tested"],-x.get("rr",0),-x["volume_ratio"]))
+        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket",stream_at=STREAM_AT,stream_count=stream_count,analyzed=len(rows),universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS))
     finally:LOCK.release()
 def worker():
     while True:
         scan()
-        WAKE.wait(5)
+        WAKE.wait(15)
         WAKE.clear()
-PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.2</title><style>
+PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.3</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0a101b;color:#eef4fc;font:14px/1.5 system-ui,-apple-system,sans-serif}main{max-width:1040px;margin:auto;padding:20px 16px 48px}header,.flex{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.brand{font-weight:800;font-size:24px;letter-spacing:-1px}.sub,.muted{color:#93a5bd;font-size:12px}.pill{border:1px solid #30415b;border-radius:20px;padding:5px 10px;font-size:11px;font-weight:700;color:#b9c8dd}.green{color:#4ee4ac}.red{color:#ff7c88}.amber{color:#f8bf65}.blue{color:#8bb6ff}.panel{border:1px solid #24344a;border-radius:16px;background:#121d2d;padding:16px;margin-top:14px}.hero{background:linear-gradient(135deg,#172c43,#101b2c 65%)}h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.7px;margin:7px 0}h2{font-size:16px;margin:20px 0 8px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:1.7px;color:#9bb3cf}.big{font-weight:800;font-size:28px;font-variant-numeric:tabular-nums;letter-spacing:-.7px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{background:#101a29;border:1px solid #283950;border-radius:12px;padding:12px}.metric strong{display:block;font-size:21px;margin-top:4px;font-variant-numeric:tabular-nums}.metric .muted{font-size:11px}button{width:100%;border:0;border-radius:10px;padding:13px;font:inherit;font-weight:800;background:#4ee4ac;color:#072719;cursor:pointer;margin-top:12px}button:disabled{background:#27364a;color:#a1b0c4;cursor:default}.coin{margin-top:9px;padding:13px;border:1px solid #283950;border-radius:12px;background:#101a29}.coinname{font-size:17px;font-weight:800}.coinicon{display:inline-grid;place-items:center;background:#26374e;border-radius:10px;width:35px;height:35px;margin-right:9px;color:#bcd8ff;font-size:13px;vertical-align:middle}.levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}.levels div{background:#0a1220;border-radius:8px;padding:8px;overflow-wrap:anywhere}.levels strong{display:block;font-variant-numeric:tabular-nums;font-size:13px}.notice{font-size:12px;color:#a9bad0;margin-top:10px}.bar{height:5px;border-radius:5px;background:#26364c;margin:12px 0;overflow:hidden}.bar i{display:block;height:100%;width:0%;background:#f8bf65}.chart{width:100%;height:100px;margin:10px 0 0}.footer{text-align:center;color:#8093ae;font-size:11px;padding:20px 0}.error{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#f8bf65}.tag{font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;background:#1c2c40}.sp{margin-top:8px} @media(min-width:700px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.layout{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}.layout h2{margin-top:14px}}
-</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.2</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
-<section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan" disabled>Şimdi Tara</button><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 3 coin</span></div><div id="errors" class="error"></div></section>
-<div class="grid sp"><div class="metric"><span class="muted">YENİ REFERANS</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">CANLI PORTFÖY</span><strong>—</strong></div><div class="metric"><span class="muted">CANLI BAŞARI</span><strong>—</strong></div></div>
-<div class="layout"><div><h2>Sinyal radarı <span class="muted">· 3 sözleşme</span></h2><div id="rows"></div><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
-<div><h2>Backtest performansı</h2><section class="panel" style="margin-top:0"><div class="eyebrow">1 EYLÜL – 9 ARALIK 2026</div><div class="big green">+%34,87</div><div class="muted">1.000 $ → 1.348,72 $ · geçmiş simülasyon</div><svg class="chart" viewBox="0 0 300 90" role="img" aria-label="Geçmiş simülasyon portföyü 1000 dolardan 1348,72 dolara çıktı"><path d="M0 78H300M0 40H300" stroke="#293b50" fill="none"/><path d="M0 78L75 73L150 25L225 8L300 0V90H0Z" fill="#4ee4ac" opacity=".09"/><path d="M0 78L75 73L150 25L225 8L300 0" stroke="#4ee4ac" stroke-width="2.5" fill="none" vector-effect="non-scaling-stroke"/></svg><div class="flex muted"><span>Eyl</span><span>Eki</span><span>Kas</span><span>Ara</span></div><div class="grid sp"><div class="metric"><span class="muted">Başarı</span><strong>%48,94</strong></div><div class="metric"><span class="muted">Düşüş</span><strong>%3,75</strong></div><div class="metric"><span class="muted">İşlem</span><strong>94</strong></div><div class="metric"><span class="muted">Kâr faktörü</span><strong>2,33</strong></div></div><p class="notice">Coin seçimi geçmiş veriye dayanıyor. Bu değerler canlı getiri veya bağımsız gelecek testi değildir.</p></section></div></div><div class="footer">TOLGA FUTURES · Public market data · Emir açmaz</div></main>
+</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.3</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
+<section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan" disabled>Şimdi Tara</button><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div></section>
+<div class="grid sp"><div class="metric"><span class="muted">TEST EDİLMİŞ REFERANS</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">KEŞİF ADAYI</span><strong id="discovery">—</strong></div><div class="metric"><span class="muted">CANLI VERİ</span><strong id="streamcount">—</strong></div></div>
+<div class="layout"><div><h2>Sinyal radarı <span class="muted">· USDT-M sürekli</span></h2><div class="flex sp"><input id="search" placeholder="Coin ara (BTC, SOL...)" style="background:#101a29;color:#eef4fc;border:1px solid #30415b;border-radius:8px;padding:10px;flex:1;min-width:100px"><select id="filter" style="background:#101a29;color:#eef4fc;padding:10px;border:1px solid #30415b;border-radius:8px"><option value="signals">Adaylar + test edilen</option><option value="all">Tüm sözleşmeler</option><option value="discovery">Keşif adayları</option></select></div><div id="rows"></div><button id="more" hidden>Daha fazla göster</button><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
+<div><h2>Backtest performansı</h2><section class="panel" style="margin-top:0"><div class="eyebrow">1 EYLÜL – 9 ARALIK 2026</div><div class="big green">+%34,87</div><div class="muted">1.000 $ → 1.348,72 $ · geçmiş simülasyon</div><svg class="chart" viewBox="0 0 300 90" role="img" aria-label="Geçmiş simülasyon portföyü 1000 dolardan 1348,72 dolara çıktı"><path d="M0 78H300M0 40H300" stroke="#293b50" fill="none"/><path d="M0 78L75 73L150 25L225 8L300 0V90H0Z" fill="#4ee4ac" opacity=".09"/><path d="M0 78L75 73L150 25L225 8L300 0" stroke="#4ee4ac" stroke-width="2.5" fill="none" vector-effect="non-scaling-stroke"/></svg><div class="flex muted"><span>Eyl</span><span>Eki</span><span>Kas</span><span>Ara</span></div><div class="grid sp"><div class="metric"><span class="muted">Başarı</span><strong>%48,94</strong></div><div class="metric"><span class="muted">Düşüş</span><strong>%3,75</strong></div><div class="metric"><span class="muted">İşlem</span><strong>94</strong></div><div class="metric"><span class="muted">Kâr faktörü</span><strong>2,33</strong></div></div><p class="notice">Sadece ETH, AVAX ve XRP portföy testi. Coin seçimi geçmiş veriye dayanıyor. Bu değerler canlı getiri veya bağımsız gelecek testi değildir.</p></section></div></div><div class="footer">TOLGA FUTURES · Public market data · Emir açmaz</div></main>
 <script>
-const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],names={ETHUSDT:'ETH',AVAXUSDT:'AVAX',XRPUSDT:'XRP'};let state=null,scanBusy=false;
+const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],names={ETHUSDT:'ETH',AVAXUSDT:'AVAX',XRPUSDT:'XRP'};let state=null,scanBusy=false,limit=30;
 const fmt=x=>Number.isFinite(x)?Number(x).toLocaleString('tr-TR',{maximumSignificantDigits:7}):'—';
 const dt=x=>new Date(x).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'});
 function el(tag,cls,txt){let e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
-function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?'VERİ AKTİF':'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?'ETH / AVAX / XRP · 1s / 4s':'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';$('timer').textContent=blocked?'—':valid?'AKTİF':'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama talebi gönderildi':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=rows.length+' / 3 coin';$('fresh').textContent=valid?fresh.length:'—';$('sides').textContent=valid?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('rows').replaceChildren();
-for(let symbol of coins){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',names[symbol]),document.createTextNode(names[symbol]+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);if(!r){box.append(el('p','notice',blocked?'API beklemede · veri yok':'Canlı veri bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}$('rows').append(box)}tick()}
+function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?'VERİ AKTİF':'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?'Tüm USDT-M radar · 1s / 4s':'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';$('timer').textContent=blocked?'—':valid?'AKTİF':'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama talebi gönderildi':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid?fresh.length:'—';$('sides').textContent=valid?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
+for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);if(!r){box.append(el('p','notice',blocked?'API beklemede · veri yok':'Güncel akış / yeterli mum geçmişi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}$('rows').append(box)}tick()}
 function tick(){if(state?.status==='cooldown'&&state.retry_at){let n=Math.max(0,Math.ceil((state.retry_at-Date.now())/1000));$('timer').textContent=[Math.floor(n/3600),Math.floor(n%3600/60),n%60].map(x=>String(x).padStart(2,'0')).join(':');}}
 async function load(){try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);state=await r.json();render()}catch(e){state={status:'error',rows:[],errors:{network:e.message}};render()}}
-$('scan').onclick=async()=>{if(scanBusy||state?.status==='cooldown')return;scanBusy=true;render();try{await fetch('/api/scan',{method:'POST'});await load()}finally{scanBusy=false;render()}};render();load();setInterval(load,5000);setInterval(tick,1000);
+$('scan').onclick=async()=>{if(scanBusy||state?.status==='cooldown')return;scanBusy=true;render();try{await fetch('/api/scan',{method:'POST'});await load()}finally{scanBusy=false;render()}};$('search').oninput=$('filter').onchange=()=>{limit=30;render()};$('more').onclick=()=>{limit+=30;render()};render();load();setInterval(load,5000);setInterval(tick,1000);
 </script></body></html>"""
 class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,kind):
@@ -308,13 +330,15 @@ def self_test():
     import io
     assert read_frame(io.BytesIO(b"\x81\x02ok"))==(True,1,b"ok")
     seed=json.loads(Path(__file__).with_name("sweep_seed_20261211.json").read_text())
-    assert all(len(seed[c])>=300 and all(b[0]-a[0]==H for a,b in zip(seed[c],seed[c][1:])) for c in COINS)
-    print("self-test passed")
+    assert all(len(seed[c])>=300 and all(b[0]-a[0]==H for a,b in zip(seed[c],seed[c][1:])) for c in TESTED)
+    assert len(COINS)==len(set(COINS)) and all(len(g)<=70 for g in GROUPS) and sum(map(len,GROUPS))==len(COINS)
+    print("self-test passed; universe",len(COINS),"groups",len(GROUPS))
 if __name__=="__main__":
     if "--self-test" in sys.argv:self_test()
     else:
         initialize()
-        threading.Thread(target=stream_worker,daemon=True).start()
+        for i,group in enumerate(GROUPS):
+            threading.Thread(target=stream_worker,args=(i,group),daemon=True).start()
         threading.Thread(target=repair_worker,daemon=True).start()
         threading.Thread(target=worker,daemon=True).start()
         ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","8080"))),Handler).serve_forever()
