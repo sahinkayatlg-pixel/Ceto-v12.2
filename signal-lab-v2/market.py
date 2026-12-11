@@ -1,11 +1,20 @@
 import os,time,threading,requests,math,json
 from pathlib import Path
+from collections import deque
 from datetime import datetime,timezone
 from email.utils import parsedate_to_datetime
 from engine import frame,STEP,prepare
 BASE=os.getenv('BINANCE_BASE','https://fapi.binance.com').rstrip('/')
 lock=threading.Lock(); cache_lock=threading.Lock(); next_at=0.; soft_until=0.; cache={}; local=threading.local()
-WEIGHT_CAP=max(100,min(1200,int(os.getenv('BINANCE_WEIGHT_CAP','600'))))
+WEIGHT_CAP=max(100,min(1200,int(os.getenv('BINANCE_WEIGHT_CAP','400'))))
+LOCAL_CAP=240
+weights=deque()
+def request_weight(path,params):
+    if path.endswith('/klines'):
+        n=int(params.get('limit',500)); return 1 if n<100 else 2 if n<500 else 5 if n<=1000 else 10
+    if path.endswith('/ticker/24hr'): return 1 if 'symbol' in params else 40
+    if path.endswith('/ticker/price'): return 1 if 'symbol' in params else 2
+    return 10
 STATE_FILE=Path(os.getenv('DATA_DIR',str(Path(__file__).parent/'data')))/'binance-cooldown.json'
 # Preserve the observed 418 ban across the first deployment.
 blocked=datetime(2026,12,12,9,2,50,tzinfo=timezone.utc).timestamp()
@@ -41,8 +50,13 @@ def get(path,**params):
     while True:
         with lock:
             if cooldown_remaining(): raise RuntimeError('Binance HTTP 418/429: '+cooldown_status())
-            wait=max(0,next_at-time.monotonic(),soft_until-time.monotonic())
+            tick=time.monotonic()
+            while weights and tick-weights[0][0]>=60: weights.popleft()
+            cost=request_weight(path,params)
+            budget_wait=max(0,weights[0][0]+60-tick) if weights and sum(w for _,w in weights)+cost>LOCAL_CAP else 0
+            wait=max(0,next_at-tick,soft_until-tick,budget_wait)
             if wait<=0:
+                weights.append((tick,cost))
                 try:
                     r=local.session.get(BASE+path,params=params,timeout=12)
                 except requests.RequestException:
