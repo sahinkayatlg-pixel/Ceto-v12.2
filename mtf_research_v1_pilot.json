@@ -1,0 +1,172 @@
+{
+  "start": "2026-11-11T00:00:00.000Z",
+  "split": "2026-12-01T00:00:00.000Z",
+  "end": "2026-12-11T00:00:00.000Z",
+  "coverage": {
+    "BTCUSDT": 3264,
+    "ETHUSDT": 3264,
+    "SOLUSDT": 3264,
+    "XRPUSDT": 3264
+  },
+  "errors": {},
+  "symbols": [
+    "ETHUSDT",
+    "SOLUSDT",
+    "XRPUSDT"
+  ],
+  "signal_rows": 88,
+  "results": {
+    "A": {
+      "train": {
+        "return_pct": -1.77,
+        "drawdown_pct": 2.68,
+        "trades": 40,
+        "win_pct": 32.5,
+        "pf": 0.72,
+        "candidate_coins_daily": 1.5,
+        "executed_coins_daily": 1.5,
+        "days_5_to_10": 0,
+        "days": 20,
+        "capSkip": 0
+      },
+      "holdout": {
+        "return_pct": 0.3,
+        "drawdown_pct": 2.49,
+        "trades": 9,
+        "win_pct": 44.44,
+        "pf": 1.13,
+        "candidate_coins_daily": 0.8,
+        "executed_coins_daily": 0.8,
+        "days_5_to_10": 0,
+        "days": 10,
+        "capSkip": 0
+      },
+      "whole": {
+        "return_pct": -1.48,
+        "drawdown_pct": 2.68,
+        "trades": 49,
+        "win_pct": 34.69,
+        "pf": 0.83,
+        "candidate_coins_daily": 1.27,
+        "executed_coins_daily": 1.27,
+        "days_5_to_10": 0,
+        "days": 30,
+        "capSkip": 0
+      }
+    },
+    "B": {
+      "train": {
+        "return_pct": 0,
+        "drawdown_pct": 0,
+        "trades": 0,
+        "win_pct": null,
+        "pf": null,
+        "candidate_coins_daily": 0,
+        "executed_coins_daily": 0,
+        "days_5_to_10": 0,
+        "days": 20,
+        "capSkip": 0
+      },
+      "holdout": {
+        "return_pct": 0,
+        "drawdown_pct": 0,
+        "trades": 0,
+        "win_pct": null,
+        "pf": null,
+        "candidate_coins_daily": 0,
+        "executed_coins_daily": 0,
+        "days_5_to_10": 0,
+        "days": 10,
+        "capSkip": 0
+      },
+      "whole": {
+        "return_pct": 0,
+        "drawdown_pct": 0,
+        "trades": 0,
+        "win_pct": null,
+        "pf": null,
+        "candidate_coins_daily": 0,
+        "executed_coins_daily": 0,
+        "days_5_to_10": 0,
+        "days": 30,
+        "capSkip": 0
+      }
+    },
+    "C": {
+      "train": {
+        "return_pct": 0,
+        "drawdown_pct": 0,
+        "trades": 0,
+        "win_pct": null,
+        "pf": null,
+        "candidate_coins_daily": 0,
+        "executed_coins_daily": 0,
+        "days_5_to_10": 0,
+        "days": 20,
+        "capSkip": 0
+      },
+      "holdout": {
+        "return_pct": 0,
+        "drawdown_pct": 0,
+        "trades": 0,
+        "win_pct": null,
+        "pf": null,
+        "candidate_coins_daily": 0,
+        "executed_coins_daily": 0,
+        "days_5_to_10": 0,
+        "days": 10,
+        "capSkip": 0
+      },
+      "whole": {
+        "return_pct": 0,
+        "drawdown_pct": 0,
+        "trades": 0,
+        "win_pct": null,
+        "pf": null,
+        "candidate_coins_daily": 0,
+        "executed_coins_daily": 0,
+        "days_5_to_10": 0,
+        "days": 30,
+        "capSkip": 0
+      }
+    },
+    "ALL": {
+      "train": {
+        "return_pct": -1.77,
+        "drawdown_pct": 2.68,
+        "trades": 40,
+        "win_pct": 32.5,
+        "pf": 0.72,
+        "candidate_coins_daily": 1.5,
+        "executed_coins_daily": 1.5,
+        "days_5_to_10": 0,
+        "days": 20,
+        "capSkip": 0
+      },
+      "holdout": {
+        "return_pct": 0.3,
+        "drawdown_pct": 2.49,
+        "trades": 9,
+        "win_pct": 44.44,
+        "pf": 1.13,
+        "candidate_coins_daily": 0.8,
+        "executed_coins_daily": 0.8,
+        "days_5_to_10": 0,
+        "days": 10,
+        "capSkip": 0
+      },
+      "whole": {
+        "return_pct": -1.48,
+        "drawdown_pct": 2.68,
+        "trades": 49,
+        "win_pct": 34.69,
+        "pf": 0.83,
+        "candidate_coins_daily": 1.27,
+        "executed_coins_daily": 1.27,
+        "days_5_to_10": 0,
+        "days": 30,
+        "capSkip": 0
+      }
+    }
+  }
+}
