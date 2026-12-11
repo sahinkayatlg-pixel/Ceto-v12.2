@@ -397,9 +397,20 @@ def detail_history(hist,cutoff):
     for b in reversed(hist):
         if tail and tail[-1][0]-b[0]!=H:break
         tail.append(b)
-    bars=list(reversed(tail))
+    recent=list(reversed(tail))
+    bars=recent
+    # If today's live segment is separated by a gap, show the latest older
+    # contiguous history as historical-only diagnostics, never as a live signal.
+    if len(bars)<299:
+        segment=[]
+        for b in reversed(hist):
+            if segment and segment[-1][0]-b[0]!=H:
+                if len(segment)>=299:break
+                segment=[]
+            segment.append(b)
+        if len(segment)>=299:bars=list(reversed(segment))
     latest=bars[-1][0]+H if bars else 0
-    base={"bars":len(bars),"asof":latest,"gap_hours":max(0,(cutoff-latest)//H) if latest else None}
+    base={"bars":len(bars),"recent_bars":len(recent),"asof":latest,"gap_hours":max(0,(cutoff-latest)//H) if latest else None}
     if len(bars)<299:return base
     close=[b[4] for b in bars]
     e20=ema(close,20);e50=ema(close,50)
@@ -543,6 +554,8 @@ def self_test():
     d=detail_history(k[:-1],cutoff)
     assert d["bars"]==400 and d["asof"]==cutoff and d["rsi"]==50 and d["support"]==99
     assert detail_history(k[:10],cutoff)["bars"]==10
+    g=detail_history(k[:350]+k[390:400],cutoff)
+    assert g["bars"]==350 and g["asof"]==350*H and g["recent_bars"]==10
     try:evaluate(k[:-1],cutoff)
     except ValueError:pass
     else:raise AssertionError("stale feed accepted")
