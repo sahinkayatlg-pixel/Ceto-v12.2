@@ -1,6 +1,7 @@
 import os, json, time, math, threading, urllib.request, urllib.error, sys, re
 import ssl, socket, struct, base64, hashlib, sqlite3, csv, io, zipfile
 from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,36 +46,57 @@ LIVE={}
 STREAM_ERROR="Bağlantı başlatılıyor"
 STREAM_AT=0
 DB=os.getenv("SWEEP_DB","data/sweep_stream.sqlite")
+PG_URL=os.getenv("SWEEP_DATABASE_URL","")
 STREAM_ERRORS={}
 ARCHIVE_STATE={"phase":"starting","files":0,"symbols":0,"error":""}
 ARCHIVE_DONE=set()
+ARCHIVE_LOCK=threading.Lock()
 ARCHIVE_BLOCK=0
 BOOTSTRAP_SEED=json.loads("{\"ETHUSDT\":[[1796936400000,1463.29,1464.95,1456.59,1459.82,95949.074],[1796940000000,1459.82,1463.99,1446.28,1449.27,123588.02],[1796943600000,1449.27,1455.02,1435.28,1448.67,158261.529],[1796947200000,1448.68,1464.9,1444.55,1463.12,145720.636],[1796950800000,1463.13,1465.87,1447.72,1456.98,140197.362],[1796954400000,1456.97,1459.74,1446.13,1447.59,106194.191],[1796958000000,1447.58,1456.41,1437.72,1448.61,212683.916],[1796961600000,1448.6,1459.94,1447.5,1451.1,91020.774],[1796965200000,1451.09,1454.93,1443.1,1444,84520.261],[1796968800000,1443.99,1453.41,1438.16,1448.18,143498.819],[1796972400000,1448.18,1451.79,1428.2,1433.25,218786.9]],\"AVAXUSDT\":[[1796936400000,5.667,5.678,5.627,5.639,330249],[1796940000000,5.639,5.643,5.567,5.593,414566],[1796943600000,5.593,5.6,5.527,5.584,512197],[1796947200000,5.584,5.656,5.582,5.65,322239],[1796950800000,5.65,5.661,5.609,5.636,403788],[1796954400000,5.636,5.64,5.589,5.597,288036],[1796958000000,5.597,5.629,5.564,5.615,337720],[1796961600000,5.614,5.663,5.609,5.618,254442],[1796965200000,5.618,5.632,5.573,5.575,278275],[1796968800000,5.575,5.597,5.546,5.583,359271],[1796972400000,5.583,5.586,5.519,5.543,364049]],\"XRPUSDT\":[[1796936400000,0.7891,0.7903,0.7857,0.7885,20766409.5],[1796940000000,0.7885,0.7896,0.7796,0.7819,18266553.3],[1796943600000,0.7819,0.7835,0.7762,0.7805,19827230.4],[1796947200000,0.7806,0.7849,0.7759,0.7846,20967318.1],[1796950800000,0.7846,0.7862,0.7793,0.7814,17456880.5],[1796954400000,0.7814,0.7814,0.7763,0.7767,15469539.3],[1796958000000,0.7766,0.7821,0.773,0.7797,23549040.6],[1796961600000,0.7797,0.7858,0.779,0.7836,13418438.4],[1796965200000,0.7836,0.7857,0.7798,0.7805,10091532.5],[1796968800000,0.7806,0.7847,0.778,0.7822,14760213.8],[1796972400000,0.7823,0.783,0.7723,0.7744,22800162.5]],\"BTCUSDT\":[[1796936400000,47312.7,47535.5,47175.1,47341.7,7395.522],[1796940000000,47341.6,47447.7,46910,46950.3,7275.635],[1796943600000,46950.2,47246.8,46666.6,46903.5,10417.678],[1796947200000,46903.6,47392.1,46713.4,47332.2,11786.157],[1796950800000,47332.3,47470.5,46979.6,47236.2,8382.105],[1796954400000,47236.3,47254.3,46728.7,46736.8,9373.35],[1796958000000,46736.7,46838.7,46361.1,46627.4,15224.218],[1796961600000,46627.4,47017.7,46585,46671.4,8305.934],[1796965200000,46671.6,46825.6,46561.6,46591,5017.825],[1796968800000,46591.1,46934.4,46455.6,46823.8,7203.499],[1796972400000,46823.8,46918.7,46176.8,46276.1,12608.225]],\"SOLUSDT\":[[1796936400000,58.83,59.01,58.62,58.77,584022.35],[1796940000000,58.77,58.97,58.01,58.18,893875.7],[1796943600000,58.17,58.21,57.62,57.94,1181804.79],[1796947200000,57.94,58.64,57.78,58.62,726359.35],[1796950800000,58.62,58.73,58.04,58.37,685003.46],[1796954400000,58.37,58.39,57.82,57.91,545133.46],[1796958000000,57.91,58.18,57.37,57.95,891002.84],[1796961600000,57.94,58.38,57.82,57.84,482365.11],[1796965200000,57.84,58.05,57.47,57.49,481160.94],[1796968800000,57.49,57.86,57.31,57.64,655256.83],[1796972400000,57.63,57.73,56.6,56.65,1313753.8]],\"BNBUSDT\":[[1796936400000,443.39,444.25,441.9,443.34,14300.74],[1796940000000,443.34,444.2,439.34,440.47,14776.39],[1796943600000,440.46,442.75,437.46,440.88,19449.97],[1796947200000,440.88,445.24,440.5,444.78,22343.19],[1796950800000,444.78,445.5,441.67,443.61,13411],[1796954400000,443.61,443.85,440,440.54,18620.47],[1796958000000,440.53,442.56,438.07,440.78,26993.01],[1796961600000,440.78,444.75,440.43,442.26,15885.53],[1796965200000,442.27,443.52,439.71,440.08,11257.75],[1796968800000,440.07,441.13,438.15,439.85,16076.12],[1796972400000,439.86,441.58,436.23,437.39,21637.86]]}")
 UNIVERSE_SET=set(COINS)
+class PostgresDB:
+    def __enter__(self):
+        import psycopg
+        self.conn=psycopg.connect(PG_URL,connect_timeout=8)
+        return self
+    def __exit__(self,typ,value,tb):
+        try:
+            if typ:self.conn.rollback()
+            else:self.conn.commit()
+        finally:self.conn.close()
+    def execute(self,sql,args=()):
+        return self.conn.execute(sql.replace("?","%s"),args)
+    def executemany(self,sql,rows):
+        with self.conn.cursor() as cur:cur.executemany(sql.replace("?","%s"),rows)
+    def executescript(self,script):
+        for stmt in script.split(";"):
+            if stmt.strip():self.conn.execute(stmt)
 def database():
+    if PG_URL:return PostgresDB()
     Path(DB).parent.mkdir(parents=True,exist_ok=True)
     return sqlite3.connect(DB,timeout=15)
 def persist_block():
     try:
-        with database() as db:db.execute("INSERT OR REPLACE INTO metadata VALUES('rest_block',?)",(str(BLOCK_UNTIL),))
+        with database() as db:db.execute("INSERT INTO metadata VALUES('rest_block',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",(str(BLOCK_UNTIL),))
     except Exception as e:print("block persist:",e,flush=True)
 def initialize():
     global BLOCK_UNTIL
     with database() as db:
-        db.executescript("CREATE TABLE IF NOT EXISTS candles(s TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(s,t));CREATE TABLE IF NOT EXISTS metadata(k TEXT PRIMARY KEY,v TEXT);")
+        db.executescript("CREATE TABLE IF NOT EXISTS candles(s TEXT,t BIGINT,o DOUBLE PRECISION,h DOUBLE PRECISION,l DOUBLE PRECISION,c DOUBLE PRECISION,v DOUBLE PRECISION,PRIMARY KEY(s,t));CREATE TABLE IF NOT EXISTS metadata(k TEXT PRIMARY KEY,v TEXT);")
         old=db.execute("SELECT v FROM metadata WHERE k='rest_block'").fetchone()
         if old:BLOCK_UNTIL=max(BLOCK_UNTIL,int(old[0]))
         for seed_file in sorted(Path(__file__).parent.glob("sweep_seed_*.json")):
             seed=json.loads(seed_file.read_text())
             for symbol,rows in seed.items():
                 if symbol not in UNIVERSE_SET:continue
-                db.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?,?,?,?)",[(symbol,*b) for b in rows if int(b[0])+H<=now()])
+                db.executemany("INSERT INTO candles VALUES(?,?,?,?,?,?,?) ON CONFLICT(s,t) DO NOTHING",[(symbol,*b) for b in rows if int(b[0])+H<=now()])
         for symbol,rows in BOOTSTRAP_SEED.items():
             if symbol in UNIVERSE_SET:
-                db.executemany("INSERT OR REPLACE INTO candles VALUES(?,?,?,?,?,?,?)",[(symbol,*b) for b in rows if b[0]+H<=now()])
+                db.executemany("INSERT INTO candles VALUES(?,?,?,?,?,?,?) ON CONFLICT(s,t) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",[(symbol,*b) for b in rows if b[0]+H<=now()])
         for symbol in COINS:
             CACHE[symbol]=list(reversed(db.execute("SELECT t,o,h,l,c,v FROM candles WHERE s=? ORDER BY t DESC LIMIT 1200",(symbol,)).fetchall()))
     persist_block()
+    print('CANDLE_STORAGE', 'postgres' if PG_URL else 'local sqlite', 'seeded',sum(bool(v) for v in CACHE.values()),flush=True)
 def merge_closed(symbol,rows):
     rows=[tuple(b) for b in rows if b[0]+H<=now()]
     if not rows:return
@@ -83,7 +105,7 @@ def merge_closed(symbol,rows):
         merged.update({b[0]:b for b in rows})
         CACHE[symbol]=sorted(merged.values())[-1200:]
         with database() as db:
-            db.executemany("INSERT OR REPLACE INTO candles VALUES(?,?,?,?,?,?,?)",[(symbol,*b) for b in rows])
+            db.executemany("INSERT INTO candles VALUES(?,?,?,?,?,?,?) ON CONFLICT(s,t) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",[(symbol,*b) for b in rows])
             db.execute("DELETE FROM candles WHERE s=? AND t<?",(symbol,CACHE[symbol][0][0]))
 def repair(symbol):
     global BLOCK_UNTIL,BLOCK_REASON
@@ -159,8 +181,9 @@ def archive_file(symbol,period,tag,start,end):
         rows=parse_archive(data,start,end)
         if rows:
             merge_closed(symbol,rows)
-            ARCHIVE_DONE.add(key)
-            ARCHIVE_STATE["files"]+=1
+            with ARCHIVE_LOCK:
+                ARCHIVE_DONE.add(key)
+                ARCHIVE_STATE["files"]+=1
     except urllib.error.HTTPError as e:
         if e.code in (418,429,403,451):
             ARCHIVE_BLOCK=block_for(e.headers,"",418,now())
@@ -171,33 +194,41 @@ def archive_file(symbol,period,tag,start,end):
     finally:
         time.sleep(.8)
 
+def archive_one(symbol):
+    if now()<ARCHIVE_BLOCK:return
+    cutoff=now()//H*H
+    today=datetime.fromtimestamp(cutoff/1000,timezone.utc).replace(hour=0)
+    today_ms=int(today.timestamp()*1000)
+    missing={t for t in missing_hours(symbol,cutoff) if t<today_ms}
+    if missing:
+        day=datetime.fromtimestamp(min(missing)/1000,timezone.utc).replace(hour=0)
+        tried_months=set()
+        while day<today and now()>=ARCHIVE_BLOCK:
+            day_ms=int(day.timestamp()*1000)
+            if not any(day_ms<=t<day_ms+24*H for t in missing):
+                day+=timedelta(days=1);continue
+            month=(day.year,day.month)
+            if month!=(today.year,today.month) and month not in tried_months:
+                tried_months.add(month)
+                first=day.replace(day=1)
+                nxt=(first+timedelta(days=32)).replace(day=1)
+                archive_file(symbol,"monthly",first.strftime("%Y-%m"),int(first.timestamp()*1000),int(nxt.timestamp()*1000))
+                missing={t for t in missing_hours(symbol,cutoff) if t<today_ms}
+            if any(day_ms<=t<day_ms+24*H for t in missing):
+                archive_file(symbol,"daily",day.strftime("%Y-%m-%d"),day_ms,day_ms+24*H)
+                missing={t for t in missing_hours(symbol,cutoff) if t<today_ms}
+            day+=timedelta(days=1)
+    with ARCHIVE_LOCK:
+        ARCHIVE_STATE["symbols"]+=1
+        if ARCHIVE_STATE["symbols"]%25==0:
+            print("ARCHIVE_PROGRESS",json.dumps(dict(ARCHIVE_STATE)),flush=True)
+
 def archive_worker():
+    # At most three public archive downloads concurrently, independent of REST.
     while True:
         ARCHIVE_STATE.update(phase="loading",symbols=0)
-        for symbol in COINS:
-            if now()<ARCHIVE_BLOCK:break
-            cutoff=now()//H*H
-            today=datetime.fromtimestamp(cutoff/1000,timezone.utc).replace(hour=0)
-            today_ms=int(today.timestamp()*1000)
-            missing={t for t in missing_hours(symbol,cutoff) if t<today_ms}
-            if missing:
-                day=datetime.fromtimestamp(min(missing)/1000,timezone.utc).replace(hour=0)
-                while day<today and now()>=ARCHIVE_BLOCK:
-                    day_ms=int(day.timestamp()*1000)
-                    if not any(day_ms<=t<day_ms+24*H for t in missing):
-                        day+=timedelta(days=1);continue
-                    if (day.year,day.month)!=(today.year,today.month):
-                        first=day.replace(day=1)
-                        nxt=(first+timedelta(days=32)).replace(day=1)
-                        archive_file(symbol,"monthly",first.strftime("%Y-%m"),int(first.timestamp()*1000),int(nxt.timestamp()*1000))
-                        missing={t for t in missing_hours(symbol,cutoff) if t<today_ms}
-                    if any(day_ms<=t<day_ms+24*H for t in missing):
-                        archive_file(symbol,"daily",day.strftime("%Y-%m-%d"),day_ms,day_ms+24*H)
-                        missing={t for t in missing_hours(symbol,cutoff) if t<today_ms}
-                    day+=timedelta(days=1)
-            ARCHIVE_STATE["symbols"]+=1
-            if ARCHIVE_STATE["symbols"]%25==0:
-                print("ARCHIVE_PROGRESS",json.dumps(dict(ARCHIVE_STATE)),flush=True)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(archive_one,COINS))
         ARCHIVE_STATE["phase"]="backoff" if now()<ARCHIVE_BLOCK else "cycle complete"
         print("ARCHIVE_PROGRESS",json.dumps(dict(ARCHIVE_STATE)),flush=True)
         time.sleep(1800 if now()>=ARCHIVE_BLOCK else max(60,min(1800,(ARCHIVE_BLOCK-now())/1000)))
@@ -381,7 +412,7 @@ def scan(manual=False):
             return None
         errors.update({"WS "+str(k+1):v for k,v in list(STREAM_ERRORS.copy().items())})
         rows.sort(key=lambda x:(x["status"] not in ("NEW_REFERENCE","DISCOVERY"),not x["tested"],-x.get("rr",0),-x["volume_ratio"]))
-        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket + Public Archive",archive=dict(ARCHIVE_STATE),stream_at=STREAM_AT,stream_count=stream_count,live_quotes=live_quotes,history_ready=history_count,analyzed=len(rows),universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS),scan_phase="complete",scan_duration_ms=now()-started,history_missing=stream_count-history_count,stream_missing=len(COINS)-stream_count)
+        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket + Public Archive",archive=dict(ARCHIVE_STATE),storage='postgres' if PG_URL else 'local sqlite',stream_at=STREAM_AT,stream_count=stream_count,live_quotes=live_quotes,history_ready=history_count,analyzed=len(rows),universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS),scan_phase="complete",scan_duration_ms=now()-started,history_missing=stream_count-history_count,stream_missing=len(COINS)-stream_count)
         result={"checked":len(COINS),"analyzed":len(rows),"stream_count":stream_count,"history_missing":stream_count-history_count,"stream_missing":len(COINS)-stream_count,"duration_ms":now()-started,"new":sum(x["status"]=="NEW_REFERENCE" for x in rows),"discovery":sum(x["status"]=="DISCOVERY" for x in rows)}
         if manual:
             STATE.update(manual_result=result,manual_at=now())
@@ -393,9 +424,9 @@ def worker():
         scan()
         WAKE.wait(15)
         WAKE.clear()
-PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.6</title><style>
+PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.7</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0a101b;color:#eef4fc;font:14px/1.5 system-ui,-apple-system,sans-serif}main{max-width:1040px;margin:auto;padding:20px 16px 48px}header,.flex{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.brand{font-weight:800;font-size:24px;letter-spacing:-1px}.sub,.muted{color:#93a5bd;font-size:12px}.pill{border:1px solid #30415b;border-radius:20px;padding:5px 10px;font-size:11px;font-weight:700;color:#b9c8dd}.green{color:#4ee4ac}.red{color:#ff7c88}.amber{color:#f8bf65}.blue{color:#8bb6ff}.panel{border:1px solid #24344a;border-radius:16px;background:#121d2d;padding:16px;margin-top:14px}.hero{background:linear-gradient(135deg,#172c43,#101b2c 65%)}h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.7px;margin:7px 0}h2{font-size:16px;margin:20px 0 8px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:1.7px;color:#9bb3cf}.big{font-weight:800;font-size:28px;font-variant-numeric:tabular-nums;letter-spacing:-.7px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{background:#101a29;border:1px solid #283950;border-radius:12px;padding:12px}.metric strong{display:block;font-size:21px;margin-top:4px;font-variant-numeric:tabular-nums}.metric .muted{font-size:11px}button{width:100%;border:0;border-radius:10px;padding:13px;font:inherit;font-weight:800;background:#4ee4ac;color:#072719;cursor:pointer;margin-top:12px}button:disabled{background:#27364a;color:#a1b0c4;cursor:default}.coin{margin-top:9px;padding:13px;border:1px solid #283950;border-radius:12px;background:#101a29}.coinname{font-size:17px;font-weight:800}.coinicon{display:inline-grid;place-items:center;background:#26374e;border-radius:10px;width:35px;height:35px;margin-right:9px;color:#bcd8ff;font-size:13px;vertical-align:middle}.levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}.levels div{background:#0a1220;border-radius:8px;padding:8px;overflow-wrap:anywhere}.levels strong{display:block;font-variant-numeric:tabular-nums;font-size:13px}.notice{font-size:12px;color:#a9bad0;margin-top:10px}.bar{height:5px;border-radius:5px;background:#26364c;margin:12px 0;overflow:hidden}.bar i{display:block;height:100%;width:0%;background:#f8bf65}.chart{width:100%;height:100px;margin:10px 0 0}.footer{text-align:center;color:#8093ae;font-size:11px;padding:20px 0}.error{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#f8bf65}.tag{font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;background:#1c2c40}.sp{margin-top:8px} @media(min-width:700px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.layout{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}.layout h2{margin-top:14px}}
-</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.6</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
+</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.7</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
 <section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan" disabled>Şimdi Tara</button><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div><p id="scanresult" class="notice" aria-live="polite"></p><div class="grid sp"><div class="metric"><span class="muted">MUM EKSİĞİ</span><strong id="missingHistory">—</strong></div><div class="metric"><span class="muted">AKIŞ EKSİĞİ</span><strong id="missingStream">—</strong></div></div></section>
 <div class="grid sp"><div class="metric"><span class="muted">TEST EDİLMİŞ REFERANS</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">KEŞİF ADAYI</span><strong id="discovery">—</strong></div><div class="metric"><span class="muted">CANLI VERİ</span><strong id="streamcount">—</strong></div></div>
 <div class="layout"><div><h2>Sinyal radarı <span class="muted">· USDT-M sürekli</span></h2><div class="flex sp"><input id="search" placeholder="Coin ara (BTC, SOL...)" style="background:#101a29;color:#eef4fc;border:1px solid #30415b;border-radius:8px;padding:10px;flex:1;min-width:100px"><select id="filter" style="background:#101a29;color:#eef4fc;padding:10px;border:1px solid #30415b;border-radius:8px"><option value="signals">Adaylar + test edilen</option><option value="all">Tüm sözleşmeler</option><option value="discovery">Keşif adayları</option></select></div><div id="rows"></div><button id="more" hidden>Daha fazla göster</button><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
@@ -405,7 +436,7 @@ const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],n
 const fmt=x=>Number.isFinite(x)?Number(x).toLocaleString('tr-TR',{maximumSignificantDigits:7}):'—';
 const dt=x=>new Date(x).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'});
 function el(tag,cls,txt){let e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
-function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';if(s.archive){$('retry').textContent+=' | Arşiv: '+s.archive.symbols+'/'+(s.total||522)+' · '+s.archive.files+' dosya · '+s.archive.phase;}$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama yapılıyor…':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('missingHistory').textContent=Number.isInteger(s.history_missing)?s.history_missing:'—';$('missingStream').textContent=Number.isInteger(s.stream_missing)?s.stream_missing:'—';$('scanresult').textContent=scanBusy?'Mevcut canlı veriler ve mum geçmişi kontrol ediliyor…':lastManual||((s.analyzed||0)===0?'Sinyal yok sonucu değil: henüz analiz için yeterli veri bulunamadı.':'');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
+function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';if(s.archive){$('retry').textContent+=' | Arşiv: '+s.archive.symbols+'/'+(s.total||522)+' · '+s.archive.files+' dosya · '+s.archive.phase+' | '+(s.storage==='postgres'?'Kalıcı DB':'Yerel geçici DB');}$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama yapılıyor…':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('missingHistory').textContent=Number.isInteger(s.history_missing)?s.history_missing:'—';$('missingStream').textContent=Number.isInteger(s.stream_missing)?s.stream_missing:'—';$('scanresult').textContent=scanBusy?'Mevcut canlı veriler ve mum geçmişi kontrol ediliyor…':lastManual||((s.analyzed||0)===0?'Sinyal yok sonucu değil: henüz analiz için yeterli veri bulunamadı.':'');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
 for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);if(!r){const p=valid?s.live_quotes?.[symbol]:undefined;if(Number.isFinite(p))box.append(el('strong','sp',fmt(p)));box.append(el('p','notice',blocked?'API beklemede · veri yok':Number.isFinite(p)?'Canlı fiyat mevcut · 299 kapanmış mum bekleniyor':'Güncel WebSocket verisi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}$('rows').append(box)}tick()}
 function tick(){if(state?.status==='cooldown'&&state.retry_at){let n=Math.max(0,Math.ceil((state.retry_at-Date.now())/1000));$('timer').textContent=[Math.floor(n/3600),Math.floor(n%3600/60),n%60].map(x=>String(x).padStart(2,'0')).join(':');}}
 async function load(){try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);state=await r.json();render()}catch(e){state={status:'error',rows:[],errors:{network:e.message}};render()}}
@@ -451,6 +482,9 @@ def self_test():
     assert parse_archive(sample.getvalue(),0,H)==[(0,100.,101.,99.,100.,5.)]
     assert parse_archive(sample.getvalue(),H,2*H)==[]
     assert all(all(b[0]-a[0]==H for a,b in zip(v,v[1:])) for v in BOOTSTRAP_SEED.values())
+    for p in Path(__file__).parent.glob("sweep_seed_20261211_12*.json"):
+        for rows in json.loads(p.read_text()).values():
+            assert rows and all(b[0]-a[0]==H for a,b in zip(rows,rows[1:]))
     print("self-test passed; universe",len(COINS),"groups",len(GROUPS),"seeded",len(refreshed))
 if __name__=="__main__":
     if "--self-test" in sys.argv:self_test()
