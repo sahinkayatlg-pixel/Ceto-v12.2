@@ -5,7 +5,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from urllib.parse import urlparse
 from engine import signal,radar,exit_reason,STEP
-from market import universe,live,get,cooldown_status,cooldown_remaining
+from market import universe,live,get,cooldown_status,cooldown_remaining,stream_status
 ROOT=Path(__file__).parent; DATA=Path(os.getenv('DATA_DIR',str(ROOT/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 PUBLIC=os.getenv('PUBLIC_RADAR')=='1'
 SCAN_INTERVAL=300_000
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
             b=(ROOT/'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
         elif path=='/api/state':
             with L:
-                v={**state,'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.send(v)
+                v={**state,'feed':stream_status(),'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.send(v)
         else: self.send({'error':'Bulunamadı'},404)
     def do_POST(self):
         if not self.authorized(): return
