@@ -79,7 +79,13 @@ def get(path,**params):
                     save_block(sec+2)
                     print(f'Binance HTTP {r.status_code}; stop requests for {sec:.0f}s',flush=True)
                     raise RuntimeError(f'Binance HTTP {r.status_code}: '+cooldown_status())
-                if r.status_code in (403,451): raise RuntimeError(f'Binance HTTP {r.status_code}: erişim engeli')
+                if r.status_code in (403,451):
+                    try: detail=str(r.json().get('msg') or r.json().get('message') or '')[:220]
+                    except (ValueError,AttributeError): detail='Borsa HTTP erişim isteğini reddetti'
+                    print(f'Binance access denied HTTP {r.status_code} {path}: {detail}',flush=True)
+                    raise RuntimeError(f'Binance HTTP {r.status_code}: erişim reddedildi. {detail}')
+                if path.endswith('/exchangeInfo'):
+                    print(f'Binance exchangeInfo HTTP {r.status_code}',flush=True)
                 if r.status_code>=500 and transient<2:
                     transient+=1; next_at=time.monotonic()+2; continue
                 r.raise_for_status(); data=r.json()
