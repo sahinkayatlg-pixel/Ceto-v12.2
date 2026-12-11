@@ -22,6 +22,8 @@ FEE=.0005
 SLIP=.0003
 LOCK=threading.Lock()
 WAKE=threading.Event()
+JOB_LOCK=threading.Lock()
+JOB={"id":0,"running":False,"phase":"idle","checked":0,"total":0,"round":0,"analyzed":0,"historical":0}
 STATE={"status":"starting","rows":[],"errors":{},"updated":0,"mode":"paper-watch-only"}
 def now():return int(time.time()*1000)
 CACHE={}
@@ -361,8 +363,10 @@ def evaluate(k,cutoff):
     volmean=sum(b[5] for b in w)/24
     vr=v/volmean if volmean>0 else 0
     price=k[-1][4];opening=k[-1][1]
-    row=dict(regime=reg,volume_ratio=vr,price=price,cutoff=cutoff,status="NO_SIGNAL")
-    if atr<=0 or vr<1.1:return row
+    row=dict(regime=reg,volume_ratio=vr,price=price,cutoff=cutoff,status="NO_SIGNAL",reason="Yapısal süpürme koşulu oluşmadı")
+    if atr<=0 or vr<1.1:
+        row["reason"]="ATR geçersiz" if atr<=0 else "Hacim oranı 1.10 altında"
+        return row
     d=0;sl=tp=None
     if reg=="UP" and l<l8 and c>l8 and c>o:d=1;sl=l-.25*atr
     elif reg=="DOWN" and h>h8 and c<h8 and c<o:d=-1;sl=h+.25*atr
@@ -375,72 +379,147 @@ def evaluate(k,cutoff):
         ext=hi48 if d==1 else lo48
         tp=ext if d*(ext-c)>risk*1.8 else c+d*risk*1.8
     entry=opening*(1+d*SLIP);risk=d*(entry-sl);reward=d*(tp-entry)
-    if min(entry,sl,tp)<=0 or risk<=0 or reward/risk<1.5 or not .004<=risk/entry<=.045:return row
+    if min(entry,sl,tp)<=0 or risk<=0 or reward/risk<1.5 or not .004<=risk/entry<=.045:
+        row["reason"]="Risk/ödül veya stop mesafesi filtresi"
+        return row
     # Backtest entry is next hourly open. It is not a live execution quote.
     touched=(k[-1][3]<=sl or k[-1][2]>=tp) if d==1 else (k[-1][2]>=sl or k[-1][3]<=tp)
     late=abs(price-entry)>risk*.15 or now()-cutoff>5*60000
-    row.update(status="LEVEL_TOUCHED" if touched else "REFERENCE_ONLY" if late else "NEW_REFERENCE",side="LONG" if d==1 else "SHORT",entry=entry,sl=sl,tp=tp,rr=reward/risk,reference_risk_pct=100*risk/entry)
+    row.update(reason="Yapısal giriş koşulu oluştu",status="LEVEL_TOUCHED" if touched else "REFERENCE_ONLY" if late else "NEW_REFERENCE",side="LONG" if d==1 else "SHORT",entry=entry,sl=sl,tp=tp,rr=reward/risk,reference_risk_pct=100*risk/entry)
     return row
+def ema(values,n):
+    x=values[0]
+    for v in values[1:]:x+=(v-x)*2/(n+1)
+    return x
+
+def detail_history(hist,cutoff):
+    tail=[]
+    for b in reversed(hist):
+        if tail and tail[-1][0]-b[0]!=H:break
+        tail.append(b)
+    bars=list(reversed(tail))
+    latest=bars[-1][0]+H if bars else 0
+    base={"bars":len(bars),"asof":latest,"gap_hours":max(0,(cutoff-latest)//H) if latest else None}
+    if len(bars)<299:return base
+    close=[b[4] for b in bars]
+    e20=ema(close,20);e50=ema(close,50)
+    atr=0;gain=loss=0
+    for i,b in enumerate(bars):
+        prev=bars[i-1][4] if i else b[1]
+        tr=max(b[2]-b[3],abs(b[2]-prev),abs(b[3]-prev))
+        atr=tr if not i else (atr*13+tr)/14
+        if i:
+            change=b[4]-prev
+            gain=(gain*13+max(0,change))/14
+            loss=(loss*13+max(0,-change))/14
+    rsi=100-100/(1+gain/loss) if loss else (100 if gain else 50)
+    h4=[bars[i][4] for i in range(3,len(bars)) if bars[i][0]//H%4==3 and bars[i-3][0]==bars[i][0]-3*H]
+    e4a=ema(h4,20);e4b=ema(h4,50)
+    mean=sum(b[5] for b in bars[-25:-1])/24
+    base.update(ema20=e20,ema50=e50,rsi=rsi,atr_pct=100*atr/close[-1],trend1="UP" if e20>e50 else "DOWN" if e20<e50 else "RANGE",trend4="UP" if e4a>e4b else "DOWN" if e4a<e4b else "RANGE",support=min(b[3] for b in bars[-25:-1]),resistance=max(b[2] for b in bars[-25:-1]),support48=min(b[3] for b in bars[-49:-1]),resistance48=max(b[2] for b in bars[-49:-1]),volume_ratio=bars[-1][5]/mean if mean else 0,closed_price=close[-1])
+    return base
+
 def scan(manual=False):
     if not LOCK.acquire(timeout=10 if manual else 0):return None
     started=now()
     try:
-        cutoff=now()//H*H;rows=[];errors={};stream_count=0;live_quotes={};history_count=0
-        if manual:STATE.update(scan_phase="running",scan_started=started)
-        for symbol in COINS:
+        cutoff=now()//H*H;rows=[];errors={};stream_count=0;live_quotes={};history_count=0;historical=0;diagnostics={}
+        for idx,symbol in enumerate(COINS):
             with FEED_LOCK:
                 stamp,live=LIVE.get(symbol,(0,None))
                 hist=[x for x in CACHE.get(symbol,[]) if x[0]<cutoff]
-            if not live or now()-stamp>30000 or live[0]!=cutoff:continue
-            stream_count+=1
-            live_quotes[symbol]=live[4]
-            tail=[]
-            for item in reversed(hist):
-                if tail and tail[-1][0]-item[0]!=H:break
-                tail.append(item)
-            if len(tail)<299 or tail[0][0]!=cutoff-H:continue
-            history_count+=1
+            fresh=bool(live and now()-stamp<=30000 and live[0]==cutoff)
+            if fresh:
+                stream_count+=1
+                live_quotes[symbol]=live[4]
             try:
-                row=evaluate(list(reversed(tail))+[live],cutoff)
-                row.update(symbol=symbol,tested=symbol in TESTED)
-                if symbol not in TESTED and row["status"]=="NEW_REFERENCE":row["status"]="DISCOVERY"
-                rows.append(row)
+                d=detail_history(hist,cutoff)
+                d["live"]=fresh
+                d["status"]="WAIT_HISTORY" if d["bars"]<299 else "HISTORICAL" if d["asof"]!=cutoff else "WAIT_STREAM" if not fresh else "READY"
+                diagnostics[symbol]=d
+                if d["bars"]>=299 and d["status"]!="READY":historical+=1
+                if d["status"]=="READY":
+                    history_count+=1
+                    tail=hist[-d["bars"]:]
+                    row=evaluate(tail+[live],cutoff)
+                    row.update(symbol=symbol,tested=symbol in TESTED)
+                    if symbol not in TESTED and row["status"]=="NEW_REFERENCE":row["status"]="DISCOVERY"
+                    rows.append(row)
             except Exception as e:
+                diagnostics[symbol]={"status":"ERROR","error":str(e)[:160],"live":fresh}
                 if len(errors)<10:errors[symbol]=str(e)[:160]
-        if now()//H*H!=cutoff:
-            if manual:STATE.update(scan_phase="idle")
-            return None
+            if manual:JOB.update(checked=idx+1,analyzed=len(rows),historical=historical,symbol=symbol)
+        if now()//H*H!=cutoff:return None
         errors.update({"WS "+str(k+1):v for k,v in list(STREAM_ERRORS.copy().items())})
         rows.sort(key=lambda x:(x["status"] not in ("NEW_REFERENCE","DISCOVERY"),not x["tested"],-x.get("rr",0),-x["volume_ratio"]))
-        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket + Public Archive",archive=dict(ARCHIVE_STATE),storage='postgres' if PG_URL else 'local sqlite',stream_at=STREAM_AT,stream_count=stream_count,live_quotes=live_quotes,history_ready=history_count,analyzed=len(rows),universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS),scan_phase="complete",scan_duration_ms=now()-started,history_missing=stream_count-history_count,stream_missing=len(COINS)-stream_count)
-        result={"checked":len(COINS),"analyzed":len(rows),"stream_count":stream_count,"history_missing":stream_count-history_count,"stream_missing":len(COINS)-stream_count,"duration_ms":now()-started,"new":sum(x["status"]=="NEW_REFERENCE" for x in rows),"discovery":sum(x["status"]=="DISCOVERY" for x in rows)}
-        if manual:
-            STATE.update(manual_result=result,manual_at=now())
-            print("MANUAL_SCAN",json.dumps(result),flush=True)
+        missing=sum(d.get("status") in ("WAIT_HISTORY","HISTORICAL") and d.get("live") for d in diagnostics.values())
+        result={"checked":len(COINS),"analyzed":len(rows),"historical":historical,"stream_count":stream_count,"history_missing":missing,"stream_missing":len(COINS)-stream_count,"duration_ms":now()-started,"new":sum(x["status"]=="NEW_REFERENCE" for x in rows),"discovery":sum(x["status"]=="DISCOVERY" for x in rows)}
+        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,diagnostics=diagnostics,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket + Public Archive",archive=dict(ARCHIVE_STATE),storage="postgres" if PG_URL else "local sqlite",stream_at=STREAM_AT,stream_count=stream_count,live_quotes=live_quotes,history_ready=history_count,analyzed=len(rows),historical=historical,universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS),scan_phase="complete",scan_duration_ms=now()-started,history_missing=missing,stream_missing=len(COINS)-stream_count)
         return result
     finally:LOCK.release()
+
+def deep_job():
+    deadline=time.monotonic()+150
+    result=None
+    try:
+        while True:
+            JOB.update(phase="analyzing",checked=0,round=JOB["round"]+1)
+            result=scan(manual=True)
+            if result and (result["analyzed"]==len(COINS) or time.monotonic()>=deadline or ARCHIVE_STATE["phase"] in ("backoff","cycle complete")):break
+            if time.monotonic()>=deadline:break
+            JOB.update(phase="waiting_data")
+            previous=ARCHIVE_STATE["files"]
+            for _ in range(10):
+                if time.monotonic()>=deadline or ARCHIVE_STATE["files"]!=previous:break
+                time.sleep(1)
+        if result:
+            result["elapsed_ms"]=now()-JOB["started"]
+            STATE.update(manual_result=result,manual_at=now())
+            JOB.update(result=result,phase="complete" if result["analyzed"]==len(COINS) else "partial")
+            print("DEEP_SCAN",json.dumps(result),flush=True)
+        else:JOB.update(phase="error",error="Saat değişimi veya tarama çakışması; tekrar deneyin")
+    except Exception as e:
+        JOB.update(phase="error",error=str(e)[:160])
+        print("DEEP_SCAN_ERROR",str(e),flush=True)
+    finally:
+        with JOB_LOCK:JOB["running"]=False
+
+def start_job():
+    with JOB_LOCK:
+        if JOB["running"]:return dict(JOB)
+        ident=JOB["id"]+1
+        JOB.clear()
+        JOB.update(id=ident,running=True,phase="queued",checked=0,total=len(COINS),round=0,analyzed=0,historical=0,started=now())
+        threading.Thread(target=deep_job,daemon=True).start()
+        return dict(JOB)
+
 def worker():
     while True:
-        scan()
+        try:
+            if not JOB["running"]:scan()
+        except Exception as e:print("AUTO_SCAN_ERROR",str(e)[:160],flush=True)
         WAKE.wait(15)
         WAKE.clear()
-PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.7</title><style>
+
+PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.8</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0a101b;color:#eef4fc;font:14px/1.5 system-ui,-apple-system,sans-serif}main{max-width:1040px;margin:auto;padding:20px 16px 48px}header,.flex{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.brand{font-weight:800;font-size:24px;letter-spacing:-1px}.sub,.muted{color:#93a5bd;font-size:12px}.pill{border:1px solid #30415b;border-radius:20px;padding:5px 10px;font-size:11px;font-weight:700;color:#b9c8dd}.green{color:#4ee4ac}.red{color:#ff7c88}.amber{color:#f8bf65}.blue{color:#8bb6ff}.panel{border:1px solid #24344a;border-radius:16px;background:#121d2d;padding:16px;margin-top:14px}.hero{background:linear-gradient(135deg,#172c43,#101b2c 65%)}h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.7px;margin:7px 0}h2{font-size:16px;margin:20px 0 8px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:1.7px;color:#9bb3cf}.big{font-weight:800;font-size:28px;font-variant-numeric:tabular-nums;letter-spacing:-.7px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{background:#101a29;border:1px solid #283950;border-radius:12px;padding:12px}.metric strong{display:block;font-size:21px;margin-top:4px;font-variant-numeric:tabular-nums}.metric .muted{font-size:11px}button{width:100%;border:0;border-radius:10px;padding:13px;font:inherit;font-weight:800;background:#4ee4ac;color:#072719;cursor:pointer;margin-top:12px}button:disabled{background:#27364a;color:#a1b0c4;cursor:default}.coin{margin-top:9px;padding:13px;border:1px solid #283950;border-radius:12px;background:#101a29}.coinname{font-size:17px;font-weight:800}.coinicon{display:inline-grid;place-items:center;background:#26374e;border-radius:10px;width:35px;height:35px;margin-right:9px;color:#bcd8ff;font-size:13px;vertical-align:middle}.levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}.levels div{background:#0a1220;border-radius:8px;padding:8px;overflow-wrap:anywhere}.levels strong{display:block;font-variant-numeric:tabular-nums;font-size:13px}.notice{font-size:12px;color:#a9bad0;margin-top:10px}.bar{height:5px;border-radius:5px;background:#26364c;margin:12px 0;overflow:hidden}.bar i{display:block;height:100%;width:0%;background:#f8bf65}.chart{width:100%;height:100px;margin:10px 0 0}.footer{text-align:center;color:#8093ae;font-size:11px;padding:20px 0}.error{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#f8bf65}.tag{font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;background:#1c2c40}.sp{margin-top:8px} @media(min-width:700px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.layout{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}.layout h2{margin-top:14px}}
-</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.7</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
-<section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan" disabled>Şimdi Tara</button><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div><p id="scanresult" class="notice" aria-live="polite"></p><div class="grid sp"><div class="metric"><span class="muted">MUM EKSİĞİ</span><strong id="missingHistory">—</strong></div><div class="metric"><span class="muted">AKIŞ EKSİĞİ</span><strong id="missingStream">—</strong></div></div></section>
+</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.8 · DEEP SCAN</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
+<section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan">Detaylı Tara</button><div id="jobstatus" class="notice" role="status" aria-live="polite">Tarama başlatılmadı.</div><div class="metric sp"><span class="muted">GEÇMİŞ ANALİZ (CANLI SİNYAL DEĞİL)</span><strong id="historical">—</strong></div><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div><p id="scanresult" class="notice" aria-live="polite"></p><div class="grid sp"><div class="metric"><span class="muted">MUM EKSİĞİ</span><strong id="missingHistory">—</strong></div><div class="metric"><span class="muted">AKIŞ EKSİĞİ</span><strong id="missingStream">—</strong></div></div></section>
 <div class="grid sp"><div class="metric"><span class="muted">TEST EDİLMİŞ REFERANS</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">KEŞİF ADAYI</span><strong id="discovery">—</strong></div><div class="metric"><span class="muted">CANLI VERİ</span><strong id="streamcount">—</strong></div></div>
-<div class="layout"><div><h2>Sinyal radarı <span class="muted">· USDT-M sürekli</span></h2><div class="flex sp"><input id="search" placeholder="Coin ara (BTC, SOL...)" style="background:#101a29;color:#eef4fc;border:1px solid #30415b;border-radius:8px;padding:10px;flex:1;min-width:100px"><select id="filter" style="background:#101a29;color:#eef4fc;padding:10px;border:1px solid #30415b;border-radius:8px"><option value="signals">Adaylar + test edilen</option><option value="all">Tüm sözleşmeler</option><option value="discovery">Keşif adayları</option></select></div><div id="rows"></div><button id="more" hidden>Daha fazla göster</button><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
+<div class="layout"><div><h2>Sinyal radarı <span class="muted">· USDT-M sürekli</span></h2><div class="flex sp"><input id="search" placeholder="Coin ara (BTC, SOL...)" style="background:#101a29;color:#eef4fc;border:1px solid #30415b;border-radius:8px;padding:10px;flex:1;min-width:100px"><select id="filter" style="background:#101a29;color:#eef4fc;padding:10px;border:1px solid #30415b;border-radius:8px"><option value="all">Tüm sözleşmeler</option><option value="signals">Adaylar + test edilen</option><option value="discovery">Keşif adayları</option></select></div><div id="rows"></div><button id="more" hidden>Daha fazla göster</button><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
 <div><h2>Backtest performansı</h2><section class="panel" style="margin-top:0"><div class="eyebrow">1 EYLÜL – 9 ARALIK 2026</div><div class="big green">+%34,87</div><div class="muted">1.000 $ → 1.348,72 $ · geçmiş simülasyon</div><svg class="chart" viewBox="0 0 300 90" role="img" aria-label="Geçmiş simülasyon portföyü 1000 dolardan 1348,72 dolara çıktı"><path d="M0 78H300M0 40H300" stroke="#293b50" fill="none"/><path d="M0 78L75 73L150 25L225 8L300 0V90H0Z" fill="#4ee4ac" opacity=".09"/><path d="M0 78L75 73L150 25L225 8L300 0" stroke="#4ee4ac" stroke-width="2.5" fill="none" vector-effect="non-scaling-stroke"/></svg><div class="flex muted"><span>Eyl</span><span>Eki</span><span>Kas</span><span>Ara</span></div><div class="grid sp"><div class="metric"><span class="muted">Başarı</span><strong>%48,94</strong></div><div class="metric"><span class="muted">Düşüş</span><strong>%3,75</strong></div><div class="metric"><span class="muted">İşlem</span><strong>94</strong></div><div class="metric"><span class="muted">Kâr faktörü</span><strong>2,33</strong></div></div><p class="notice">Sadece ETH, AVAX ve XRP portföy testi. Coin seçimi geçmiş veriye dayanıyor. Bu değerler canlı getiri veya bağımsız gelecek testi değildir.</p></section></div></div><div class="footer">TOLGA FUTURES · Public market data · Emir açmaz</div></main>
 <script>
-const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],names={ETHUSDT:'ETH',AVAXUSDT:'AVAX',XRPUSDT:'XRP'};let state=null,scanBusy=false,limit=30,lastManual="";
+const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],names={ETHUSDT:'ETH',AVAXUSDT:'AVAX',XRPUSDT:'XRP'};let state=null,scanBusy=false,limit=30,lastManual="",job=null;
 const fmt=x=>Number.isFinite(x)?Number(x).toLocaleString('tr-TR',{maximumSignificantDigits:7}):'—';
 const dt=x=>new Date(x).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'});
 function el(tag,cls,txt){let e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
-function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';if(s.archive){$('retry').textContent+=' | Arşiv: '+s.archive.symbols+'/'+(s.total||522)+' · '+s.archive.files+' dosya · '+s.archive.phase+' | '+(s.storage==='postgres'?'Kalıcı DB':'Yerel geçici DB');}$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama yapılıyor…':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('missingHistory').textContent=Number.isInteger(s.history_missing)?s.history_missing:'—';$('missingStream').textContent=Number.isInteger(s.stream_missing)?s.stream_missing:'—';$('scanresult').textContent=scanBusy?'Mevcut canlı veriler ve mum geçmişi kontrol ediliyor…':lastManual||((s.analyzed||0)===0?'Sinyal yok sonucu değil: henüz analiz için yeterli veri bulunamadı.':'');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
-for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);if(!r){const p=valid?s.live_quotes?.[symbol]:undefined;if(Number.isFinite(p))box.append(el('strong','sp',fmt(p)));box.append(el('p','notice',blocked?'API beklemede · veri yok':Number.isFinite(p)?'Canlı fiyat mevcut · 299 kapanmış mum bekleniyor':'Güncel WebSocket verisi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}$('rows').append(box)}tick()}
+function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';if(s.archive){$('retry').textContent+=' | Arşiv: '+s.archive.symbols+'/'+(s.total||522)+' · '+s.archive.files+' dosya · '+s.archive.phase+' | '+(s.storage==='postgres'?'Kalıcı DB':'Yerel geçici DB');}$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=scanBusy||!!job?.running;$('scan').textContent=job?.running?'Detaylı tarama sürüyor…':scanBusy?'Başlatılıyor…':'Detaylı Tara';$('historical').textContent=s.historical??'—';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('missingHistory').textContent=Number.isInteger(s.history_missing)?s.history_missing:'—';$('missingStream').textContent=Number.isInteger(s.stream_missing)?s.stream_missing:'—';$('scanresult').textContent=job?.running?'Gerçek mum verileri inceleniyor; eksik veri için arşiv takip ediliyor.':lastManual||((s.analyzed||0)===0?'Sinyal yok sonucu değil: henüz analiz için yeterli veri bulunamadı.':'');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
+for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);const d=s.diagnostics?.[symbol];if(!r){const p=valid?s.live_quotes?.[symbol]:undefined;if(Number.isFinite(p))box.append(el('strong','sp',fmt(p)));box.append(el('p','notice',blocked?'API beklemede · veri yok':Number.isFinite(p)?'Canlı fiyat mevcut · 299 kapanmış mum bekleniyor':'Güncel WebSocket verisi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(r.reason)box.append(el('p','notice','Filtre: '+r.reason));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}if(d){box.append(el('p','notice','Kesintisiz kapanmış mum: '+(d.bars??'—')+' · '+(d.asof?dt(d.asof):'tarih yok')+(d.gap_hours?' · '+d.gap_hours+' saat eksik':'')));if(Number.isFinite(d.rsi)){const tr=x=>({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[x]||'—');box.append(el('p','notice',(d.status==='READY'?'Güncel teknik analiz':'GEÇMİŞ ANALİZ · CANLI SİNYAL DEĞİL')+' · 1s '+tr(d.trend1)+' / 4s '+tr(d.trend4)));box.append(el('p','notice','RSI '+fmt(d.rsi)+' · ATR %'+fmt(d.atr_pct)+' · Hacim '+fmt(d.volume_ratio)+'x'));box.append(el('p','notice','EMA20 '+fmt(d.ema20)+' · EMA50 '+fmt(d.ema50)));box.append(el('p','notice','24s destek '+fmt(d.support)+' · direnç '+fmt(d.resistance)+' | 48s destek '+fmt(d.support48)+' · direnç '+fmt(d.resistance48)));}}$('rows').append(box)}tick()}
 function tick(){if(state?.status==='cooldown'&&state.retry_at){let n=Math.max(0,Math.ceil((state.retry_at-Date.now())/1000));$('timer').textContent=[Math.floor(n/3600),Math.floor(n%3600/60),n%60].map(x=>String(x).padStart(2,'0')).join(':');}}
-async function load(){try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);state=await r.json();render()}catch(e){state={status:'error',rows:[],errors:{network:e.message}};render()}}
-$('scan').onclick=async()=>{if(scanBusy||state?.status==='cooldown')return;scanBusy=true;lastManual='';render();try{const res=await fetch('/api/scan',{method:'POST'});const q=await res.json();if(!res.ok)throw Error(q.message||('HTTP '+res.status));lastManual=q.checked+' kontrol · '+q.analyzed+' analiz · '+q.history_missing+' mum eksiği · '+q.stream_missing+' akış eksiği · '+(q.new+q.discovery)+' yeni aday · '+(q.duration_ms/1000).toFixed(2)+' sn';if(!q.analyzed)lastManual+=' | Analiz yapılamadı: veri eksik.';await load()}catch(e){lastManual='Tarama hatası: '+e.message}finally{scanBusy=false;render()}};$('search').oninput=$('filter').onchange=()=>{limit=30;render()};$('more').onclick=()=>{limit+=30;render()};render();load();setInterval(load,5000);setInterval(tick,1000);
+function drawJob(){const p=$('progress'),line=$('jobstatus');if(!job||!job.id){p.hidden=true;return}p.hidden=false;p.firstElementChild.style.width=Math.min(100,100*(job.checked||0)/(job.total||522))+'%';const phase={queued:'Başlatıldı',analyzing:'Analiz ediliyor',waiting_data:'Eksik gerçek mumlar bekleniyor',complete:'Tamamlandı',partial:'Kısmi tamamlandı',error:'Hata'}[job.phase]||job.phase;line.textContent=phase+' · '+(job.checked||0)+'/'+(job.total||522)+' kontrol · '+(job.analyzed||0)+' canlı analiz · '+(job.historical||0)+' geçmiş analiz'+(job.running?' · '+(job.symbol||''):'');if(job.result&&!job.running){const q=job.result;lastManual=q.analyzed+'/'+q.checked+' canlı analiz · '+q.historical+' geçmiş analiz · '+q.history_missing+' mum eksiği · '+q.stream_missing+' akış eksiği · '+((q.elapsed_ms||q.duration_ms)/1000).toFixed(1)+' sn'+(job.phase==='partial'?' | Tam kapsama sağlanmadı.':'')}if(job.error)lastManual=job.error;}
+async function load(){try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);state=await r.json();job=state.job||job;drawJob();render()}catch(e){$('jobstatus').textContent='Bağlantı hatası: '+e.message;}}
+async function startScan(){if(scanBusy||job?.running)return;scanBusy=true;$('scan').disabled=true;$('jobstatus').textContent='Tarama isteği gönderildi…';$('progress').hidden=false;try{const res=await fetch('/api/scan',{method:'POST'});if(!res.ok)throw Error('HTTP '+res.status);job=await res.json();drawJob();await load()}catch(e){lastManual='Tarama hatası: '+e.message;$('jobstatus').textContent=lastManual;}finally{scanBusy=false;render()}}
+$('scan').onclick=startScan;$('search').oninput=$('filter').onchange=()=>{limit=30;render()};$('more').onclick=()=>{limit+=30;render()};render();load();setInterval(load,2000);setInterval(tick,1000);
 </script></body></html>"""
 class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,kind):
@@ -450,19 +529,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def do_GET(self):
         if urlsplit(self.path).path=="/health":self.send(200,"ok","text/plain")
-        elif urlsplit(self.path).path=="/api/status":self.send(200,json.dumps(dict(STATE),allow_nan=False),"application/json")
+        elif urlsplit(self.path).path=="/api/status":self.send(200,json.dumps(dict(STATE,job=dict(JOB)),allow_nan=False),"application/json")
         elif urlsplit(self.path).path=="/":self.send(200,PAGE,"text/html; charset=utf-8")
         else:self.send(404,"not found","text/plain")
     def do_POST(self):
         if urlsplit(self.path).path=="/api/scan":
-            result=scan(manual=True)
-            if result is None:self.send(409,json.dumps({"message":"Tarama meşgul veya saat değişti; tekrar deneyin"}),"application/json")
-            else:self.send(200,json.dumps(result),"application/json")
+            self.send(202,json.dumps(start_job()),"application/json")
         else:self.send(404,"not found","text/plain")
 def self_test():
     cutoff=400*H
     k=[(i*H,100,101,99,100,1000) for i in range(401)]
     assert evaluate(k,cutoff)["status"]=="NO_SIGNAL"
+    d=detail_history(k[:-1],cutoff)
+    assert d["bars"]==400 and d["asof"]==cutoff and d["rsi"]==50 and d["support"]==99
+    assert detail_history(k[:10],cutoff)["bars"]==10
     try:evaluate(k[:-1],cutoff)
     except ValueError:pass
     else:raise AssertionError("stale feed accepted")
