@@ -16,8 +16,9 @@ def request_weight(path,params):
     if path.endswith('/ticker/price'): return 1 if 'symbol' in params else 2
     return 10
 STATE_FILE=Path(os.getenv('DATA_DIR',str(Path(__file__).parent/'data')))/'binance-cooldown.json'
-# Preserve the observed 418 ban across the first deployment.
-blocked=datetime(2026,12,12,9,2,50,tzinfo=timezone.utc).timestamp()
+# The recorded Render IP restriction belongs to Render only. Honor
+# real Retry-After and any locally persisted block on every deployment.
+blocked=datetime(2026,12,12,9,2,50,tzinfo=timezone.utc).timestamp() if os.getenv('RENDER') else 0.0
 try: blocked=max(blocked,float(json.loads(STATE_FILE.read_text())['until']))
 except (OSError,ValueError,TypeError,KeyError): pass
 def cooldown_remaining(): return math.ceil(max(0,blocked-time.time()))
