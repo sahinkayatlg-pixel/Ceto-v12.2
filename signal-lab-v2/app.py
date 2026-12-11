@@ -4,7 +4,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from urllib.parse import urlparse
 from engine import signal,radar,exit_reason,STEP
-from market import universe,live,get,cooldown_status
+from market import universe,live,get,cooldown_status,cooldown_remaining
 ROOT=Path(__file__).parent; DATA=Path(os.getenv('DATA_DIR',str(ROOT/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 L=threading.RLock(); state={'running':False,'done':0,'total':0,'errors':0,'error':'','signals':[],'radar':[],'finished':None,'mode':'pullback','ok':0,'groups':[],'results':[],'active_group':None}
 try: positions=json.loads((DATA/'positions.json').read_text())
@@ -57,7 +57,6 @@ def scan(mode):
                             halt |= any(k in msg for k in ('418','429','bekleme süresi','HTTP 451','HTTP 403'))
                         finally:
                             with L: state['done']+=1; g['done']+=1
-                    if state['done']==len(jobs) and state['ok']==0: halt=True
                     if halt: break
                 with L: g['status']='DURDU' if halt and g['done']<g['total'] else ('HATALI' if g['errors'] else 'TAMAM')
                 if halt: break
@@ -109,15 +108,17 @@ class Handler(BaseHTTPRequestHandler):
         expected='Basic '+base64.b64encode(('radar:'+password).encode()).decode()
         if hmac.compare_digest(self.headers.get('Authorization',''),expected): return True
         self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="Signal Lab"'); self.send_header('Cache-Control','no-store'); self.end_headers(); return False
+    def do_HEAD(self):
+        self.send_response(200); self.send_header('Cache-Control','no-store'); self.end_headers()
     def do_GET(self):
         path=urlparse(self.path).path
-        if path=='/health': return self.send({'ok':True})
+        if path=='/health': return self.send({'ok':True,'market_blocked':bool(cooldown_remaining())})
         if not self.authorized(): return
         if path=='/':
             b=(ROOT/'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
         elif path=='/api/state':
             with L:
-                v={**state,'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':positions,'server_time':int(time.time()*1000)}; self.send(v)
+                v={**state,'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':positions,'server_time':int(time.time()*1000)}; self.send(v)
         else: self.send({'error':'Bulunamadı'},404)
     def do_POST(self):
         if not self.authorized(): return
@@ -126,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             with L:
                 if path=='/api/scan':
                     if state['running']: return self.send({'error':'Tarama zaten çalışıyor'},409)
+                    if cooldown_remaining(): return self.send({'error':cooldown_status()},429)
                     mode=d.get('mode','pullback'); assert mode in ('both','breakout','pullback')
                     state.update(running=True,done=0,total=0,ok=0,errors=0,error='',signals=[],radar=[],results=[],groups=new_groups(),active_group=None,finished=None,mode=mode); threading.Thread(target=scan,args=(mode,),daemon=True).start()
                 elif path=='/api/track':
