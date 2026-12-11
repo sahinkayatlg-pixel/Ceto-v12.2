@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: tolga-futures-sweep-v1
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: tolga-sweep-paper-v1
+    buildCommand: pip install "psycopg[binary]>=3.3,<4" && python -m py_compile tolga_sweep_paper.py && python tolga_sweep_paper.py --self-test
+    startCommand: python tolga_sweep_paper.py
+    envVars:
+      - key: SWEEP_DATABASE_URL
+        fromDatabase:
+          name: tolga-sweep-candle-cache
+          property: connectionString
+databases:
+  - name: tolga-sweep-candle-cache
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: "16"
