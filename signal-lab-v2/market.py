@@ -16,7 +16,9 @@ stream_lock=threading.RLock()
 stream_rows={}
 stream_jobs={}
 stream_until=0.
-stream_denied=False
+stream_denied=os.getenv('BINANCE_ACCESS_PAUSED')=='1'
+access_message='Binance HTTP 451: Bölgesel erişim kısıtlaması. İzinli veri kaynağı gerekli.' if stream_denied else ''
+def access_denial(): return access_message
 stream_last=0.
 stream_connections=0
 stream_hits=0
@@ -118,6 +120,7 @@ def save_block(seconds):
 # One shared outbound request lane for scan and position monitor.
 GAP=max(0.8,float(os.getenv('BINANCE_REQUEST_GAP','0.8')))
 def cooldown_status():
+    if access_denial(): return access_denial()
     remaining=cooldown_remaining()
     if remaining: return f'Binance erişim/kota engeli: {remaining} sn. Tarama durdu; süre bitince yeniden başlatın.'
     remaining=math.ceil(max(0,soft_until-time.monotonic()))
@@ -131,11 +134,12 @@ def retry_seconds(r,fallback):
             except Exception: pass
     return fallback
 def get(path,**params):
-    global next_at,soft_until
+    global next_at,soft_until,access_message,stream_denied
     transient=0; throttles=0
     if not hasattr(local,'session'): local.session=requests.Session()
     while True:
         with lock:
+            if access_denial(): raise RuntimeError(access_denial())
             if cooldown_remaining(): raise RuntimeError('Binance HTTP 418/429: '+cooldown_status())
             tick=time.monotonic()
             while weights and tick-weights[0][0]>=60: weights.popleft()
@@ -166,12 +170,12 @@ def get(path,**params):
                     print(f'Binance HTTP {r.status_code}; stop requests for {sec:.0f}s',flush=True)
                     raise RuntimeError(f'Binance HTTP {r.status_code}: '+cooldown_status())
                 if r.status_code in (403,451):
-                    global stream_denied
                     stream_denied=True
                     try: detail=str(r.json().get('msg') or r.json().get('message') or '')[:220]
                     except (ValueError,AttributeError): detail='Borsa HTTP erişim isteğini reddetti'
                     print(f'Binance access denied HTTP {r.status_code} {path}: {detail}',flush=True)
-                    raise RuntimeError(f'Binance HTTP {r.status_code}: erişim reddedildi. {detail}')
+                    access_message=f'Binance HTTP {r.status_code}: erişim reddedildi. {detail}'
+                    raise RuntimeError(access_message)
                 if path.endswith('/exchangeInfo'):
                     print(f'Binance exchangeInfo HTTP {r.status_code}',flush=True)
                 if r.status_code>=500 and transient<2:
