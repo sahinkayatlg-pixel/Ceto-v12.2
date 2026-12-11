@@ -1,13 +1,31 @@
-import os,time,threading,requests,math
+import os,time,threading,requests,math,json
+from pathlib import Path
+from datetime import datetime,timezone
 from email.utils import parsedate_to_datetime
 from engine import frame,STEP,prepare
 BASE=os.getenv('BINANCE_BASE','https://fapi.binance.com').rstrip('/')
-lock=threading.Lock(); next_at=0.; blocked=0.; cache={}; local=threading.local()
+lock=threading.Lock(); cache_lock=threading.Lock(); next_at=0.; soft_until=0.; cache={}; local=threading.local()
+WEIGHT_CAP=max(100,min(1200,int(os.getenv('BINANCE_WEIGHT_CAP','600'))))
+STATE_FILE=Path(os.getenv('DATA_DIR',str(Path(__file__).parent/'data')))/'binance-cooldown.json'
+# Preserve the observed 418 ban across the first deployment.
+blocked=datetime(2026,12,12,9,2,50,tzinfo=timezone.utc).timestamp()
+try: blocked=max(blocked,float(json.loads(STATE_FILE.read_text())['until']))
+except (OSError,ValueError,TypeError,KeyError): pass
+def cooldown_remaining(): return math.ceil(max(0,blocked-time.time()))
+def save_block(seconds):
+    global blocked
+    blocked=max(blocked,time.time()+seconds)
+    try:
+        STATE_FILE.parent.mkdir(parents=True,exist_ok=True)
+        tmp=STATE_FILE.with_suffix('.tmp'); tmp.write_text(json.dumps({'until':blocked})); tmp.replace(STATE_FILE)
+    except OSError as e: print('Cooldown storage:',type(e).__name__,flush=True)
 # One shared outbound request lane for scan and position monitor.
 GAP=max(0.8,float(os.getenv('BINANCE_REQUEST_GAP','0.8')))
 def cooldown_status():
-    remaining=math.ceil(max(0,blocked-time.monotonic()))
-    return f'Binance kota beklemesi: {remaining} sn; tarama kaldığı yerden otomatik devam edecek' if remaining else ''
+    remaining=cooldown_remaining()
+    if remaining: return f'Binance erişim/kota engeli: {remaining} sn. Tarama durdu; süre bitince yeniden başlatın.'
+    remaining=math.ceil(max(0,soft_until-time.monotonic()))
+    return f'Kota koruması: {remaining} sn; tarama devam edecek.' if remaining else ''
 def retry_seconds(r,fallback):
     raw=r.headers.get('Retry-After')
     if raw:
@@ -17,12 +35,13 @@ def retry_seconds(r,fallback):
             except Exception: pass
     return fallback
 def get(path,**params):
-    global next_at,blocked
+    global next_at,soft_until
     transient=0; throttles=0
     if not hasattr(local,'session'): local.session=requests.Session()
     while True:
         with lock:
-            wait=max(0,next_at-time.monotonic(),blocked-time.monotonic())
+            if cooldown_remaining(): raise RuntimeError('Binance HTTP 418/429: '+cooldown_status())
+            wait=max(0,next_at-time.monotonic(),soft_until-time.monotonic())
             if wait<=0:
                 try:
                     r=local.session.get(BASE+path,params=params,timeout=12)
@@ -34,7 +53,7 @@ def get(path,**params):
                 next_at=time.monotonic()+GAP
                 if r.status_code in (418,429):
                     throttles+=1
-                    sec=retry_seconds(r,min(900,60*2**min(throttles-1,4)) if r.status_code==429 else 300)
+                    sec=retry_seconds(r,min(900,60*2**min(throttles-1,4)) if r.status_code==429 else 3600)
                     # Binance can report an absolute ban expiry in its JSON error.
                     if r.status_code==418:
                         try:
@@ -42,14 +61,18 @@ def get(path,**params):
                             match=re.search(r'banned until (\d+)',str(r.json()),re.I)
                             if match: sec=max(sec,int(match.group(1))/1000-time.time()+2)
                         except Exception: pass
-                    blocked=max(blocked,time.monotonic()+sec)
-                    print(f'Binance HTTP {r.status_code}; pause {sec:.0f}s; automatic retry',flush=True)
-                    if throttles>=8: raise RuntimeError(f'Binance HTTP {r.status_code}: tekrar deneme sınırı aşıldı')
-                    continue
+                    save_block(sec+2)
+                    print(f'Binance HTTP {r.status_code}; stop requests for {sec:.0f}s',flush=True)
+                    raise RuntimeError(f'Binance HTTP {r.status_code}: '+cooldown_status())
                 if r.status_code in (403,451): raise RuntimeError(f'Binance HTTP {r.status_code}: erişim engeli')
                 if r.status_code>=500 and transient<2:
                     transient+=1; next_at=time.monotonic()+2; continue
                 r.raise_for_status(); data=r.json()
+                try: used=int(r.headers.get('X-MBX-USED-WEIGHT-1M','0'))
+                except (ValueError,TypeError): used=0
+                if used>=WEIGHT_CAP:
+                    soft_until=time.monotonic()+62-(time.time()%60)
+                    print(f'Binance shared IP weight {used}; protective pause',flush=True)
                 if isinstance(data,dict) and 'code' in data and data['code']<0: raise RuntimeError(str(data))
                 return data
         time.sleep(min(wait,2))
@@ -61,10 +84,24 @@ def klines(symbol,tf,limit=499,**kw): return get('/fapi/v1/klines',symbol=symbol
 def live(symbol,now=None,all_frames=False):
     now=int(time.time()*1000) if now is None else now; data=[]
     for tf,ms,n in [('15m',STEP,499),('4h',16*STEP,180),('1d',96*STEP,180)]:
-        key=(symbol,tf,now//ms); rows=cache.get(key)
-        if rows is None:
-            rows=klines(symbol,tf,n,endTime=now); cache[key]=rows
-            if len(cache)>3500: cache.clear()
+        key=(symbol,tf); bucket=now//ms
+        with cache_lock: previous=cache.get(key)
+        if previous and previous[0]==bucket:
+            rows=previous[1]
+        else:
+            delta=bucket-previous[0] if previous else n
+            if previous and 0<delta<min(97,n-1):
+                fresh=klines(symbol,tf,delta+2,endTime=now)
+                merged={int(row[0]):row for row in previous[1]+fresh}
+                rows=[merged[k] for k in sorted(merged)][-n:]
+            else: rows=klines(symbol,tf,n,endTime=now)
+            check=frame(rows,now)
+            if check.empty or int(check.end.iloc[-1]) < bucket*ms-1 or (len(check)>1 and (check.index.to_series().diff().dropna()!=ms).any()):
+                raise RuntimeError('Mum verisi eksik veya güncel değil')
+            with cache_lock:
+                current=cache.get(key)
+                if not current or current[0]<=bucket: cache[key]=(bucket,rows)
+                if len(cache)>4000: cache.pop(next(iter(cache)))
         data.append(frame(rows,now))
     if any(d.empty or now-int(d.end.iloc[-1])>ms+120000 for d,ms in zip(data,[STEP,16*STEP,96*STEP])): raise RuntimeError('Mum verisi güncel değil')
     if any(len(d)>1 and (d.index.to_series().diff().dropna()!=ms).any() for d,ms in zip(data,[STEP,16*STEP,96*STEP])): raise RuntimeError('Eksik mum dizisi')
