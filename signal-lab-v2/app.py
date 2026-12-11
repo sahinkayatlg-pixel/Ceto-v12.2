@@ -34,12 +34,12 @@ def scan(mode):
             state['total']=len(symbols)
             for g,ss in zip(state['groups'],groups): g['total']=len(ss)
         halt=False
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             for gi,ss in enumerate(groups):
                 g=state['groups'][gi]
                 with L: g['status']='TARANIYOR'; state['active_group']=gi+1
-                for off in range(0,len(ss),5):
-                    jobs={pool.submit(inspect,s,vol.get(s,0),mode,int(time.time()*1000),gi+1):s for s in ss[off:off+5]}
+                for off in range(0,len(ss),3):
+                    jobs={pool.submit(inspect,s,vol.get(s,0),mode,int(time.time()*1000),gi+1):s for s in ss[off:off+3]}
                     for f in as_completed(jobs):
                         sym=jobs[f]
                         try:
@@ -85,7 +85,7 @@ def track(p,prices):
 def monitor():
     while True:
         with L: active=[dict(p) for p in positions if p['status']=='TAKİPTE']
-        if active:
+        if active and not cooldown_remaining():
             try: prices={r['symbol']:float(r['price']) for r in get('/fapi/v1/ticker/price')}
             except Exception as e: prices={}; err=str(e)
             for p in active:
@@ -96,14 +96,14 @@ def monitor():
                 with L:
                     for i,old in enumerate(positions):
                         if old['id']==p['id'] and old['status']=='TAKİPTE': positions[i]=p; save(); break
-        time.sleep(30)
+        time.sleep(60)
 class Handler(BaseHTTPRequestHandler):
     def send(self,obj,status=200):
         b=json.dumps(obj,ensure_ascii=False,allow_nan=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
     def authorized(self):
         password=os.getenv('RADAR_PASSWORD','')
         if not password:
-            if os.getenv('RENDER'): self.send({'error':'RADAR_PASSWORD yapılandırılmadı'},503); return False
+            if os.getenv('RENDER') or os.getenv('RAILWAY_ENVIRONMENT_ID'): self.send({'error':'RADAR_PASSWORD yapılandırılmadı'},503); return False
             return True
         expected='Basic '+base64.b64encode(('radar:'+password).encode()).decode()
         if hmac.compare_digest(self.headers.get('Authorization',''),expected): return True
