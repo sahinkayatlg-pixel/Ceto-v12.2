@@ -7,6 +7,9 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlsplit, quote
 H=3600000
+Q=H//4
+MTF_BARS=240
+MTF_CACHE={}
 TESTED=("ETHUSDT","AVAXUSDT","XRPUSDT")
 UNIVERSE=json.loads(Path(__file__).with_name("sweep_universe.json").read_text())
 COINS=tuple(dict.fromkeys([*TESTED,*UNIVERSE["symbols"]]))
@@ -15,7 +18,7 @@ UNICODE_COINS=tuple(x for x in COINS if not x.isascii())
 GROUPS=[ASCII_COINS[i:i+70] for i in range(0,len(ASCII_COINS),70)]
 if UNICODE_COINS:GROUPS.append(UNICODE_COINS)
 def stream_path(group):
-    return "/market/stream?streams="+"/".join(quote(x.lower()+"@kline_1h",safe="@_") for x in group)
+    return "/market/stream?streams="+"/".join(quote(x.lower()+"@kline_15m",safe="@_") for x in group)
 WS_BLOCK_UNTIL=0
 WS_CONNECT_LOCK=threading.Lock()
 FEE=.0005
@@ -319,13 +322,13 @@ def receive_event(payload):
     data=data.get("data",data)
     if data.get("e")!="kline":return False
     k=data["k"];symbol=k.get("s",data.get("s"));stamp=int(data["E"])
-    if symbol not in UNIVERSE_SET or k.get("i")!="1h" or abs(now()-stamp)>120000:return False
+    if symbol not in UNIVERSE_SET or k.get("i")!="15m" or abs(now()-stamp)>120000:return False
     t=int(k["t"])
-    if t%H or int(k["T"])!=t+H-1:return False
+    if t%Q or int(k["T"])!=t+Q-1:return False
     bar=(t,float(k["o"]),float(k["h"]),float(k["l"]),float(k["c"]),float(k["v"]))
     if not all(math.isfinite(x) for x in bar) or min(bar[1:5])<=0 or bar[5]<0 or bar[2]<max(bar[1],bar[4]) or bar[3]>min(bar[1],bar[4]):return False
     if k.get("x"):
-        merge_closed(symbol,[bar])
+        merge_quarters(symbol,[bar])
     else:
         with FEED_LOCK:
             prev=LIVE.get(symbol)
@@ -464,7 +467,7 @@ def detail_history(hist,cutoff):
     base.update(ema20=e20,ema50=e50,rsi=rsi,atr_pct=100*atr/close[-1],trend1="UP" if e20>e50 else "DOWN" if e20<e50 else "RANGE",trend4="UP" if e4a>e4b else "DOWN" if e4a<e4b else "RANGE",support=min(b[3] for b in bars[-25:-1]),resistance=max(b[2] for b in bars[-25:-1]),support48=min(b[3] for b in bars[-49:-1]),resistance48=max(b[2] for b in bars[-49:-1]),volume_ratio=bars[-1][5]/mean if mean else 0,closed_price=close[-1])
     return base
 
-def scan(manual=False):
+def legacy_scan(manual=False):
     if not LOCK.acquire(timeout=10 if manual else 0):return None
     started=now()
     try:
@@ -503,6 +506,181 @@ def scan(manual=False):
         return result
     finally:LOCK.release()
 
+
+def mtf_init():
+    with database() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS quarters(s TEXT,t BIGINT,o DOUBLE PRECISION,h DOUBLE PRECISION,l DOUBLE PRECISION,c DOUBLE PRECISION,v DOUBLE PRECISION,PRIMARY KEY(s,t))")
+        for s in COINS:
+            MTF_CACHE[s]=list(reversed(db.execute("SELECT t,o,h,l,c,v FROM quarters WHERE s=? ORDER BY t DESC LIMIT 260",(s,)).fetchall()))
+    print("MTF_STORAGE",sum(bool(v) for v in MTF_CACHE.values()),flush=True)
+
+def merge_quarters(s,rows):
+    rows=[tuple(b) for b in rows if b[0]+Q<=now()]
+    if not rows:return
+    with SYMBOL_LOCKS[s]:
+        with FEED_LOCK:z={b[0]:b for b in MTF_CACHE.get(s,[])}
+        z.update({b[0]:b for b in rows})
+        new=sorted(z.values())[-260:]
+        with database() as db:
+            db.executemany("INSERT INTO quarters VALUES(?,?,?,?,?,?,?) ON CONFLICT(s,t) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",[(s,*b) for b in rows])
+            db.execute("DELETE FROM quarters WHERE s=? AND t<?",(s,new[0][0]))
+        with FEED_LOCK:MTF_CACHE[s]=new
+
+def quarter_tail(rows,cut):
+    z={b[0]:b for b in rows if b[0]<cut}
+    out=[]
+    for t in range(cut-Q,cut-(MTF_BARS+1)*Q,-Q):
+        if t not in z:break
+        out.append(z[t])
+    return list(reversed(out))
+
+def mtf_repair(s):
+    global BLOCK_UNTIL,BLOCK_REASON
+    if now()<BLOCK_UNTIL:return False
+    cut=now()//Q*Q
+    with FEED_LOCK:have={b[0] for b in MTF_CACHE.get(s,[])}
+    missing=[t for t in range(cut-MTF_BARS*Q,cut,Q) if t not in have]
+    if not missing:return False
+    start=min(missing);limit=(cut-start)//Q
+    url="https://fapi.binance.com/fapi/v1/klines?"+urlencode(dict(symbol=s,interval="15m",startTime=start,endTime=cut-1,limit=limit))
+    REPAIR_STATE["requests"]+=1
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"TolgaFuturesMTF/2.0"}),timeout=12) as resp:raw=json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code in (418,429,403,451):
+            BLOCK_UNTIL=block_for(e.headers,e.read(4096).decode("utf-8","replace"),418 if e.code in (403,451) else e.code,now())
+            BLOCK_REASON="Binance REST "+str(e.code)
+            REPAIR_STATE.update(phase="blocked",error=BLOCK_REASON)
+            persist_block()
+            return False
+        raise
+    if not isinstance(raw,list):raise ValueError("REST response invalid")
+    rows=[]
+    for x in raw:
+        t=int(x[0]);b=(t,*map(float,x[1:6]))
+        if not start<=t<cut or t%Q or int(x[6])!=t+Q-1 or not all(math.isfinite(v) for v in b) or min(b[1:5])<=0 or b[5]<0 or b[2]<max(b[1],b[4]) or b[3]>min(b[1],b[4]) or b[2]<b[3]:raise ValueError("REST invalid OHLCV")
+        rows.append(b)
+    merge_quarters(s,rows)
+    with FEED_LOCK:ready=len(quarter_tail(MTF_CACHE.get(s,[]),cut))==MTF_BARS
+    if ready:REPAIR_STATE["repaired"]+=1
+    return True
+
+def mtf_repair_worker():
+    while True:
+        cut=now()//Q*Q
+        with FEED_LOCK:missing=[s for s in COINS if len(quarter_tail(MTF_CACHE.get(s,[]),cut))<MTF_BARS]
+        REPAIR_STATE.update(remaining=len(missing),phase="blocked" if now()<BLOCK_UNTIL else "repairing" if missing else "ready")
+        if now()<BLOCK_UNTIL:
+            REPAIR_WAKE.wait(min(60,max(1,(BLOCK_UNTIL-now())/1000)));REPAIR_WAKE.clear();continue
+        for s in missing:
+            if now()<BLOCK_UNTIL:break
+            try:
+                if mtf_repair(s):
+                    with FEED_LOCK:ready=len(quarter_tail(MTF_CACHE.get(s,[]),now()//Q*Q))==MTF_BARS
+                    if ready:REPAIR_STATE["remaining"]=max(0,REPAIR_STATE["remaining"]-1)
+                    if REPAIR_STATE["requests"]%25==0:print("MTF_REPAIR",json.dumps(dict(REPAIR_STATE)),flush=True)
+            except Exception as e:
+                REPAIR_STATE["error"]=str(e)[:160]
+                print("mtf repair",s,str(e)[:160],flush=True)
+            time.sleep(1.2)
+        REPAIR_WAKE.wait(15 if missing else 30);REPAIR_WAKE.clear()
+
+def aggregate_quarters(rows,n):
+    out=[];step=n*Q
+    for i in range(len(rows)-n+1):
+        z=rows[i:i+n]
+        if z[0][0]%step or any(b[0]!=z[0][0]+j*Q for j,b in enumerate(z)):continue
+        out.append((z[0][0],z[0][1],max(b[2] for b in z),min(b[3] for b in z),z[-1][4],sum(b[5] for b in z)))
+    return out
+
+def mtf_features(rows):
+    close=[b[4] for b in rows]
+    e9=ema(close,9);e21=ema(close,21);e50=ema(close,50)
+    atr=gain=loss=0.
+    for i,b in enumerate(rows):
+        prev=close[i-1] if i else b[1];tr=max(b[2]-b[3],abs(b[2]-prev),abs(b[3]-prev))
+        atr=tr if not i else (13*atr+tr)/14
+        if i:
+            gain=(13*gain+max(0,b[4]-prev))/14
+            loss=(13*loss+max(0,prev-b[4]))/14
+    rsi=100-100/(1+gain/loss) if loss else (100 if gain else 50)
+    v=sum(b[5] for b in rows[-21:-1])/20
+    return dict(c=close[-1],e9=e9,e21=e21,e50=e50,atr=atr,rsi=rsi,mom=close[-1]-close[-4],body=close[-1]-rows[-1][1],vol=rows[-1][5]/v if v else 0)
+
+def alignment(f,d):
+    return 20*sum((d*(f["e9"]-f["e21"])>0,d*(f["c"]-f["e21"])>0,d*f["mom"]>0,d*(f["rsi"]-50)>0,d*f["body"]>0))
+
+def pivot_levels(rows,d):
+    j=2 if d>0 else 3
+    return [b[j] for i,b in enumerate(rows) if 2<=i<len(rows)-2 and all(d*b[j]>=d*rows[k][j] for k in (i-2,i-1,i+1,i+2))]
+
+def mtf_evaluate(q,cut,live=None):
+    if len(q)!=MTF_BARS or q[-1][0]!=cut-Q or any(b[0]-a[0]!=Q for a,b in zip(q,q[1:])):raise ValueError("Eksik 15dk mum")
+    h=aggregate_quarters(q,4);m=aggregate_quarters(q,2)
+    if len(h)<50 or len(m)<100 or h[-1][0]+H!=cut//H*H or m[-1][0]+2*Q!=cut//(2*Q)*(2*Q):raise ValueError("Eksik 30dk/1s mum")
+    f=[mtf_features(z) for z in (q,m,h)]
+    a,b,k=f;p=a["c"]
+    if min(x["atr"] for x in f)<=0:raise ValueError("ATR geçersiz")
+    regime="UP" if k["e9"]>k["e21"] and k["c"]>k["e21"] else "DOWN" if k["e9"]<k["e21"] and k["c"]<k["e21"] else "RANGE"
+    row=dict(status="NO_SIGNAL",reason="Üç zaman dilimi aynı yönde teyit vermedi",price=live[4] if live else p,regime=regime,volume_ratio=a["vol"],cutoff=cut,mtf=True,bars15=len(q),bars30=len(m),bars60=len(h))
+    possible=[]
+    for d in (1,-1):
+        scores=[alignment(x,d) for x in f]
+        if min(scores)<60 or any(d*(x["e9"]-x["e21"])<=0 or d*(x["c"]-x["e21"])<=0 for x in (b,k)):continue
+        if d*a["body"]<=0 or d*a["mom"]<=0 or a["vol"]<.8:continue
+        if d*(p-a["e9"])>1.5*a["atr"]:continue
+        score=round(.35*scores[0]+.30*scores[1]+.35*scores[2])
+        possible.append((score,d,scores))
+    if not possible:return row
+    score,d,scores=max(possible)
+    row.update(score=score,tf_scores=dict(m15=scores[0],m30=scores[1],h1=scores[2]))
+    swing=min(x[3] for x in q[-12:]) if d>0 else max(x[2] for x in q[-12:])
+    sl=swing-d*.25*a["atr"];risk=d*(p-sl)
+    levels=[v for v in pivot_levels(m,d)+pivot_levels(h,d) if d*(v-p)>.25*a["atr"]]
+    if not levels or risk<=0 or not .002<=risk/p<=.055:
+        row["reason"]="Yapısal destek/direnç veya stop mesafesi uygun değil";return row
+    target=min(levels,key=lambda v:d*(v-p))-d*.1*a["atr"];reward=d*(target-p)
+    if min(p,sl,target)<=0 or reward/risk<1.3:
+        row["reason"]="İlk yapısal hedefte risk/ödül 1.3 altında";return row
+    status="DISCOVERY"
+    if live is None:status="REFERENCE_ONLY"
+    elif (live[3]<=sl or live[2]>=target) if d>0 else (live[2]>=sl or live[3]<=target):status="LEVEL_TOUCHED"
+    elif abs(live[4]-p)>.35*risk or d*(live[4]-sl)<=0 or d*(target-live[4])<=0:status="REFERENCE_ONLY"
+    row.update(status=status,side="LONG" if d>0 else "SHORT",entry=p,sl=sl,tp=target,rr=reward/risk,reference_risk_pct=100*risk/p,target_pct=100*reward/p,reason="15dk + 30dk + 1s kapanış teyidi; puan olasılık değildir")
+    return row
+
+def scan(manual=False):
+    if not LOCK.acquire(timeout=10 if manual else 0):return None
+    started=now()
+    try:
+        cut=now()//Q*Q;rows=[];errors={};quotes={};diagnostics={}
+        for idx,s in enumerate(COINS):
+            with FEED_LOCK:
+                stamp,live=LIVE.get(s,(0,None));hist=MTF_CACHE.get(s,[])[:]
+            fresh=bool(live and now()-stamp<=30000 and live[0]==cut)
+            if fresh:quotes[s]=live[4]
+            tail=quarter_tail(hist,cut)
+            d=dict(bars=len(tail),asof=tail[-1][0]+Q if tail else 0,live=fresh,status="WAIT_HISTORY")
+            if len(tail)==MTF_BARS:
+                try:
+                    row=mtf_evaluate(tail,cut,live if fresh else None)
+                    row.update(symbol=s,tested=False)
+                    rows.append(row);d.update(status="READY",trend1=row["regime"])
+                except Exception as e:
+                    d.update(status="ERROR",error=str(e)[:160])
+                    if len(errors)<10:errors[s]=str(e)[:160]
+            diagnostics[s]=d
+            if manual:JOB.update(checked=idx+1,analyzed=len(rows),historical=0,symbol=s)
+        if now()//Q*Q!=cut:return None
+        rows.sort(key=lambda x:(x["status"]!="DISCOVERY",-x.get("score",0),-x.get("rr",0),x["symbol"]))
+        missing=len(COINS)-len(rows)
+        active=[x for x in rows if x["status"]=="DISCOVERY"]
+        result=dict(checked=len(COINS),analyzed=len(rows),historical=0,stream_count=len(quotes),history_missing=missing,stream_missing=len(COINS)-len(quotes),duration_ms=now()-started,new=0,discovery=len(active))
+        STATE.update(status="ok" if not missing else "partial" if rows or quotes else "connecting",rows=rows,diagnostics=diagnostics,errors=errors,updated=now(),cutoff=cut,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance closed 15m / aggregated 30m / 1h",archive=dict(ARCHIVE_STATE),repair=dict(REPAIR_STATE),storage="postgres" if PG_URL else "local sqlite",stream_at=STREAM_AT,stream_count=len(quotes),live_quotes=quotes,history_ready=len(rows),analyzed=len(rows),historical=0,universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS),scan_phase="complete",scan_duration_ms=now()-started,history_missing=missing,stream_missing=len(COINS)-len(quotes))
+        return result
+    finally:LOCK.release()
+
+
 def deep_job():
     # Keep the manual scan open while the conservative repair worker is making progress.
     deadline=time.monotonic()+2700
@@ -513,7 +691,7 @@ def deep_job():
             result=scan(manual=True)
             if result and result["analyzed"]==len(COINS):break
             if time.monotonic()>=deadline:break
-            if now()<BLOCK_UNTIL and ARCHIVE_STATE["phase"] in ("backoff","cycle complete"):
+            if now()<BLOCK_UNTIL:
                 JOB["partial_reason"]="Binance REST engeli; güncel mumlar tamamlanamadı."
                 break
             if result and REPAIR_STATE["phase"]=="ready" and ARCHIVE_STATE["phase"]=="cycle complete" and result["history_missing"]==0 and JOB["round"]>=3:
@@ -558,22 +736,22 @@ def worker():
         WAKE.wait(15)
         WAKE.clear()
 
-PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.9.1</title><style>
+PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V2.0 MTF</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0a101b;color:#eef4fc;font:14px/1.5 system-ui,-apple-system,sans-serif}main{max-width:1040px;margin:auto;padding:20px 16px 48px}header,.flex{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.brand{font-weight:800;font-size:24px;letter-spacing:-1px}.sub,.muted{color:#93a5bd;font-size:12px}.pill{border:1px solid #30415b;border-radius:20px;padding:5px 10px;font-size:11px;font-weight:700;color:#b9c8dd}.green{color:#4ee4ac}.red{color:#ff7c88}.amber{color:#f8bf65}.blue{color:#8bb6ff}.panel{border:1px solid #24344a;border-radius:16px;background:#121d2d;padding:16px;margin-top:14px}.hero{background:linear-gradient(135deg,#172c43,#101b2c 65%)}h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.7px;margin:7px 0}h2{font-size:16px;margin:20px 0 8px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:1.7px;color:#9bb3cf}.big{font-weight:800;font-size:28px;font-variant-numeric:tabular-nums;letter-spacing:-.7px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{background:#101a29;border:1px solid #283950;border-radius:12px;padding:12px}.metric strong{display:block;font-size:21px;margin-top:4px;font-variant-numeric:tabular-nums}.metric .muted{font-size:11px}button{width:100%;border:0;border-radius:10px;padding:13px;font:inherit;font-weight:800;background:#4ee4ac;color:#072719;cursor:pointer;margin-top:12px}button:disabled{background:#27364a;color:#a1b0c4;cursor:default}.coin{margin-top:9px;padding:13px;border:1px solid #283950;border-radius:12px;background:#101a29}.coinname{font-size:17px;font-weight:800}.coinicon{display:inline-grid;place-items:center;background:#26374e;border-radius:10px;width:35px;height:35px;margin-right:9px;color:#bcd8ff;font-size:13px;vertical-align:middle}.levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}.levels div{background:#0a1220;border-radius:8px;padding:8px;overflow-wrap:anywhere}.levels strong{display:block;font-variant-numeric:tabular-nums;font-size:13px}.notice{font-size:12px;color:#a9bad0;margin-top:10px}.bar{height:5px;border-radius:5px;background:#26364c;margin:12px 0;overflow:hidden}.bar i{display:block;height:100%;width:0%;background:#f8bf65}.chart{width:100%;height:100px;margin:10px 0 0}.footer{text-align:center;color:#8093ae;font-size:11px;padding:20px 0}.error{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#f8bf65}.tag{font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;background:#1c2c40}.sp{margin-top:8px} @media(min-width:700px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.layout{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}.layout h2{margin-top:14px}}
-</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.9.1</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
-<section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan">Detaylı Tara</button><div id="jobstatus" class="notice" role="status" aria-live="polite">Tarama başlatılmadı.</div><div class="metric sp"><span class="muted">GEÇMİŞ ANALİZ (CANLI SİNYAL DEĞİL)</span><strong id="historical">—</strong></div><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div><p id="scanresult" class="notice" aria-live="polite"></p><div class="grid sp"><div class="metric"><span class="muted">MUM EKSİĞİ</span><strong id="missingHistory">—</strong></div><div class="metric"><span class="muted">AKIŞ EKSİĞİ</span><strong id="missingStream">—</strong></div></div></section>
-<div class="grid sp"><div class="metric"><span class="muted">BTC / USDT</span><strong id="btc">—</strong></div><div class="metric"><span class="muted">BTC 1S / 4S TREND</span><strong id="btctrend" style="font-size:15px">—</strong></div><div class="metric"><span class="muted">TEST EDİLMİŞ REFERANS</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">KEŞİF ADAYI</span><strong id="discovery">—</strong></div><div class="metric"><span class="muted">CANLI VERİ</span><strong id="streamcount">—</strong></div></div>
+</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V2.0 MTF</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
+<section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance · 15 dk / 30 dk / 1 saat kapanış teyidi</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan">Detaylı Tara</button><div id="jobstatus" class="notice" role="status" aria-live="polite">Tarama başlatılmadı.</div><div class="metric sp"><span class="muted">ÜÇ ZAMAN DİLİMİ · TAM KAPSAM</span><strong id="historical">—</strong></div><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div><p id="scanresult" class="notice" aria-live="polite"></p><div class="grid sp"><div class="metric"><span class="muted">MUM EKSİĞİ</span><strong id="missingHistory">—</strong></div><div class="metric"><span class="muted">AKIŞ EKSİĞİ</span><strong id="missingStream">—</strong></div></div></section>
+<div class="grid sp"><div class="metric"><span class="muted">BTC / USDT</span><strong id="btc">—</strong></div><div class="metric"><span class="muted">BTC 1S TREND</span><strong id="btctrend" style="font-size:15px">—</strong></div><div class="metric"><span class="muted">3/3 TEYİTLİ ADAY</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">KEŞİF ADAYI</span><strong id="discovery">—</strong></div><div class="metric"><span class="muted">CANLI VERİ</span><strong id="streamcount">—</strong></div></div>
 <div class="layout"><div><h2>AKTİF SİNYALLER <span class="muted">· USDT-M sürekli</span></h2><div id="signalSummary" class="notice"></div><div class="flex sp"><input id="search" placeholder="Coin ara (BTC, SOL...)" style="background:#101a29;color:#eef4fc;border:1px solid #30415b;border-radius:8px;padding:10px;flex:1;min-width:100px"><select id="filter" style="background:#101a29;color:#eef4fc;padding:10px;border:1px solid #30415b;border-radius:8px"><option value="signals">Aktif sinyaller</option><option value="long">LONG adayları</option><option value="short">SHORT adayları</option><option value="discovery">Keşif adayları</option><option value="all">Tüm coinler (isteğe bağlı)</option></select></div><div id="rows"></div><button id="more" hidden>Daha fazla göster</button><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
-<div><h2>Backtest performansı</h2><section class="panel" style="margin-top:0"><div class="eyebrow">1 EYLÜL – 9 ARALIK 2026</div><div class="big green">+%34,87</div><div class="muted">1.000 $ → 1.348,72 $ · geçmiş simülasyon</div><svg class="chart" viewBox="0 0 300 90" role="img" aria-label="Geçmiş simülasyon portföyü 1000 dolardan 1348,72 dolara çıktı"><path d="M0 78H300M0 40H300" stroke="#293b50" fill="none"/><path d="M0 78L75 73L150 25L225 8L300 0V90H0Z" fill="#4ee4ac" opacity=".09"/><path d="M0 78L75 73L150 25L225 8L300 0" stroke="#4ee4ac" stroke-width="2.5" fill="none" vector-effect="non-scaling-stroke"/></svg><div class="flex muted"><span>Eyl</span><span>Eki</span><span>Kas</span><span>Ara</span></div><div class="grid sp"><div class="metric"><span class="muted">Başarı</span><strong>%48,94</strong></div><div class="metric"><span class="muted">Düşüş</span><strong>%3,75</strong></div><div class="metric"><span class="muted">İşlem</span><strong>94</strong></div><div class="metric"><span class="muted">Kâr faktörü</span><strong>2,33</strong></div></div><p class="notice">Sadece ETH, AVAX ve XRP portföy testi. Coin seçimi geçmiş veriye dayanıyor. Bu değerler canlı getiri veya bağımsız gelecek testi değildir.</p></section></div></div><div class="footer">TOLGA FUTURES · Public market data · Emir açmaz</div></main>
+<div><h2>Önceki motorun backtesti (V2.0 değil)</h2><section class="panel" style="margin-top:0"><div class="eyebrow">1 EYLÜL – 9 ARALIK 2026</div><div class="big green">+%34,87</div><div class="muted">1.000 $ → 1.348,72 $ · geçmiş simülasyon</div><svg class="chart" viewBox="0 0 300 90" role="img" aria-label="Geçmiş simülasyon portföyü 1000 dolardan 1348,72 dolara çıktı"><path d="M0 78H300M0 40H300" stroke="#293b50" fill="none"/><path d="M0 78L75 73L150 25L225 8L300 0V90H0Z" fill="#4ee4ac" opacity=".09"/><path d="M0 78L75 73L150 25L225 8L300 0" stroke="#4ee4ac" stroke-width="2.5" fill="none" vector-effect="non-scaling-stroke"/></svg><div class="flex muted"><span>Eyl</span><span>Eki</span><span>Kas</span><span>Ara</span></div><div class="grid sp"><div class="metric"><span class="muted">Başarı</span><strong>%48,94</strong></div><div class="metric"><span class="muted">Düşüş</span><strong>%3,75</strong></div><div class="metric"><span class="muted">İşlem</span><strong>94</strong></div><div class="metric"><span class="muted">Kâr faktörü</span><strong>2,33</strong></div></div><p class="notice">Sadece ETH, AVAX ve XRP portföy testi. Coin seçimi geçmiş veriye dayanıyor. Bu değerler canlı getiri veya bağımsız gelecek testi değildir.</p></section></div></div><div class="footer">TOLGA FUTURES · Public market data · Emir açmaz</div></main>
 <script>
 const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],names={ETHUSDT:'ETH',AVAXUSDT:'AVAX',XRPUSDT:'XRP'};let state=null,scanBusy=false,limit=12,lastManual="",job=null;
 const fmt=x=>Number.isFinite(x)?Number(x).toLocaleString('tr-TR',{maximumSignificantDigits:7}):'—';
 const dt=x=>new Date(x).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'});
 function el(tag,cls,txt){let e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
-function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';if(s.archive){$('retry').textContent+=' | Arşiv: '+s.archive.symbols+'/'+(s.total||522)+' · '+s.archive.files+' dosya · '+s.archive.phase+' | '+(s.storage==='postgres'?'Kalıcı DB':'Yerel geçici DB');}if(s.repair){$('retry').textContent+=' | REST: '+({blocked:'engelli',repairing:'eksik mumlar onarılıyor',ready:'hazır'}[s.repair.phase]||s.repair.phase)+' · '+s.repair.remaining+' coin eksik';}$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=scanBusy||!!job?.running;$('scan').textContent=job?.running?'Detaylı tarama sürüyor…':scanBusy?'Başlatılıyor…':'Detaylı Tara';$('historical').textContent=s.historical??'—';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('missingHistory').textContent=Number.isInteger(s.history_missing)?s.history_missing:'—';$('missingStream').textContent=Number.isInteger(s.stream_missing)?s.stream_missing:'—';$('scanresult').textContent=job?.running?'Gerçek mum verileri inceleniyor; eksik veri için arşiv takip ediliyor.':lastManual||((s.analyzed||0)===0?'Sinyal yok sonucu değil: henüz analiz için yeterli veri bulunamadı.':'');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));const active=rows.filter(r=>['NEW_REFERENCE','DISCOVERY'].includes(r.status));const rank=(a,b)=>Number(b.tested)-Number(a.tested)||(b.rr||0)-(a.rr||0)||b.volume_ratio-a.volume_ratio;const longs=active.filter(r=>r.side==='LONG').sort(rank),shorts=active.filter(r=>r.side==='SHORT').sort(rank);$('btc').textContent=fmt(s.live_quotes?.BTCUSDT);const btc=s.diagnostics?.BTCUSDT,tr=x=>({UP:'Yükseliş',DOWN:'Düşüş',RANGE:'Yatay'}[x]||'—');$('btctrend').textContent=btc?.status==='READY'?tr(btc.trend1)+' / '+tr(btc.trend4):'Güncel veri bekleniyor';$('signalSummary').textContent='LONG '+longs.length+' · SHORT '+shorts.length+' | '+(s.analyzed||0)+'/'+(s.total||522)+' canlı analiz';let ordered=q?[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q.replace('/',''))):f==='all'?universe:f==='discovery'?active.filter(r=>r.status==='DISCOVERY').sort(rank).map(r=>r.symbol):f==='long'?longs.map(r=>r.symbol):f==='short'?shorts.map(r=>r.symbol):[...longs.slice(0,3),...shorts.slice(0,3)].map(r=>r.symbol);$('more').hidden=ordered.length<=limit;if(!ordered.length){$('rows').append(el('p','notice',q?'Eşleşen coin yok.':(s.analyzed||0)===(s.total||522)?'Şu anda koşulları sağlayan aktif sinyal yok.':'Aktif sinyal yok; tüm piyasa henüz analiz edilmedi.'));}
-for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);const d=s.diagnostics?.[symbol];if(!r){const p=valid?s.live_quotes?.[symbol]:undefined;if(Number.isFinite(p))box.append(el('strong','sp',fmt(p)));box.append(el('p','notice',blocked?'API beklemede · veri yok':Number.isFinite(p)?'Canlı fiyat mevcut · 299 kapanmış mum bekleniyor':'Güncel WebSocket verisi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(r.reason)box.append(el('p','notice','Filtre: '+r.reason));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}if(d&&(q||f==='all')){box.append(el('p','notice','Kesintisiz kapanmış mum: '+(d.bars??'—')+' · '+(d.asof?dt(d.asof):'tarih yok')+(d.gap_hours?' · '+d.gap_hours+' saat eksik':'')));if(Number.isFinite(d.rsi)){const tr=x=>({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[x]||'—');box.append(el('p','notice',(d.status==='READY'?'Güncel teknik analiz':'GEÇMİŞ ANALİZ · CANLI SİNYAL DEĞİL')+' · 1s '+tr(d.trend1)+' / 4s '+tr(d.trend4)));box.append(el('p','notice','RSI '+fmt(d.rsi)+' · ATR %'+fmt(d.atr_pct)+' · Hacim '+fmt(d.volume_ratio)+'x'));box.append(el('p','notice','EMA20 '+fmt(d.ema20)+' · EMA50 '+fmt(d.ema50)));box.append(el('p','notice','24s destek '+fmt(d.support)+' · direnç '+fmt(d.resistance)+' | 48s destek '+fmt(d.support48)+' · direnç '+fmt(d.resistance48)));}}$('rows').append(box)}tick()}
+function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='DISCOVERY');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';if(false&&s.archive){$('retry').textContent+=' | Arşiv: '+s.archive.symbols+'/'+(s.total||522)+' · '+s.archive.files+' dosya · '+s.archive.phase+' | '+(s.storage==='postgres'?'Kalıcı DB':'Yerel geçici DB');}if(s.repair){$('retry').textContent+=' | REST: '+({blocked:'engelli',repairing:'eksik mumlar onarılıyor',ready:'hazır'}[s.repair.phase]||s.repair.phase)+' · '+s.repair.remaining+' coin eksik';}$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=scanBusy||!!job?.running;$('scan').textContent=job?.running?'Detaylı tarama sürüyor…':scanBusy?'Başlatılıyor…':'Detaylı Tara';$('historical').textContent=(s.analyzed||0)+' / '+(s.total||522);$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('missingHistory').textContent=Number.isInteger(s.history_missing)?s.history_missing:'—';$('missingStream').textContent=Number.isInteger(s.stream_missing)?s.stream_missing:'—';$('scanresult').textContent=job?.running?'240 kapanmış 15dk mumdan 30dk ve 1s hesaplanıyor; eksik veri onarılıyor.':lastManual||((s.analyzed||0)===0?'Sinyal yok sonucu değil: henüz analiz için yeterli veri bulunamadı.':'');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));const active=rows.filter(r=>['NEW_REFERENCE','DISCOVERY'].includes(r.status));const rank=(a,b)=>(b.score||0)-(a.score||0)||(b.rr||0)-(a.rr||0)||b.volume_ratio-a.volume_ratio;const longs=active.filter(r=>r.side==='LONG').sort(rank),shorts=active.filter(r=>r.side==='SHORT').sort(rank);$('btc').textContent=fmt(s.live_quotes?.BTCUSDT);const btc=s.diagnostics?.BTCUSDT,tr=x=>({UP:'Yükseliş',DOWN:'Düşüş',RANGE:'Yatay'}[x]||'—');$('btctrend').textContent=btc?.status==='READY'?tr(btc.trend1):'Güncel veri bekleniyor';$('signalSummary').textContent='LONG '+longs.length+' · SHORT '+shorts.length+' | '+(s.analyzed||0)+'/'+(s.total||522)+' canlı analiz';let ordered=q?[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q.replace('/',''))):f==='all'?universe:f==='discovery'?active.filter(r=>r.status==='DISCOVERY').sort(rank).map(r=>r.symbol):f==='long'?longs.map(r=>r.symbol):f==='short'?shorts.map(r=>r.symbol):[...longs.slice(0,3),...shorts.slice(0,3)].map(r=>r.symbol);$('more').hidden=ordered.length<=limit;if(!ordered.length){$('rows').append(el('p','notice',q?'Eşleşen coin yok.':(s.analyzed||0)===(s.total||522)?'Şu anda koşulları sağlayan aktif sinyal yok.':'Aktif sinyal yok; tüm piyasa henüz analiz edilmedi.'));}
+for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);const d=s.diagnostics?.[symbol];if(!r){const p=valid?s.live_quotes?.[symbol]:undefined;if(Number.isFinite(p))box.append(el('strong','sp',fmt(p)));box.append(el('p','notice',blocked?'API beklemede · veri yok':Number.isFinite(p)?'Canlı fiyat mevcut · 240 kapanmış 15dk mum bekleniyor':'Güncel WebSocket verisi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'3/3 teyitli deneysel aday',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(r.reason)box.append(el('p','notice','Filtre: '+r.reason));if(r.tf_scores){box.append(el('p','notice','15dk %'+r.tf_scores.m15+' · 30dk %'+r.tf_scores.m30+' · 1s %'+r.tf_scores.h1+' | Teknik uyum %'+r.score+' (kazanma olasılığı değil)'));}if(!r.tested)box.append(el('p','notice','Deneysel · V2.0 MTF geçmiş testi henüz yapılmadı.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)+' · TP %'+fmt(r.target_pct)+' · SL %'+fmt(r.reference_risk_pct)))}}if(d&&(q||f==='all')){box.append(el('p','notice','Kesintisiz kapanmış mum: '+(d.bars??'—')+' · '+(d.asof?dt(d.asof):'tarih yok')+(d.gap_hours?' · '+d.gap_hours+' saat eksik':'')));if(Number.isFinite(d.rsi)){const tr=x=>({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[x]||'—');box.append(el('p','notice',(d.status==='READY'?'Güncel teknik analiz':'GEÇMİŞ ANALİZ · CANLI SİNYAL DEĞİL')+' · 1s '+tr(d.trend1)+' / 4s '+tr(d.trend4)));box.append(el('p','notice','RSI '+fmt(d.rsi)+' · ATR %'+fmt(d.atr_pct)+' · Hacim '+fmt(d.volume_ratio)+'x'));box.append(el('p','notice','EMA20 '+fmt(d.ema20)+' · EMA50 '+fmt(d.ema50)));box.append(el('p','notice','24s destek '+fmt(d.support)+' · direnç '+fmt(d.resistance)+' | 48s destek '+fmt(d.support48)+' · direnç '+fmt(d.resistance48)));}}$('rows').append(box)}tick()}
 function tick(){if(state?.status==='cooldown'&&state.retry_at){let n=Math.max(0,Math.ceil((state.retry_at-Date.now())/1000));$('timer').textContent=[Math.floor(n/3600),Math.floor(n%3600/60),n%60].map(x=>String(x).padStart(2,'0')).join(':');}}
-function drawJob(){const p=$('progress'),line=$('jobstatus');if(!job||!job.id){p.hidden=true;return}p.hidden=false;p.firstElementChild.style.width=Math.min(100,100*(job.checked||0)/(job.total||522))+'%';const phase={queued:'Başlatıldı',analyzing:'Analiz ediliyor',waiting_data:'Güncel mumlar tamamlanıyor',complete:'Tamamlandı',partial:'Kısmi tamamlandı',error:'Hata'}[job.phase]||job.phase;line.textContent=phase+' · '+(job.checked||0)+'/'+(job.total||522)+' kontrol · '+(job.analyzed||0)+' canlı analiz · '+(job.historical||0)+' geçmiş analiz'+(job.running?' · '+(job.symbol||''):'');if(job.result&&!job.running){const q=job.result;lastManual=q.analyzed+'/'+q.checked+' canlı analiz · '+q.historical+' geçmiş analiz · '+q.history_missing+' mum eksiği · '+q.stream_missing+' akış eksiği · '+((q.elapsed_ms||q.duration_ms)/1000).toFixed(1)+' sn'+(job.phase==='partial'?' | '+(q.partial_reason||'Tam kapsama sağlanmadı.'):'')}if(job.error)lastManual=job.error;}
+function drawJob(){const p=$('progress'),line=$('jobstatus');if(!job||!job.id){p.hidden=true;return}p.hidden=false;p.firstElementChild.style.width=Math.min(100,100*(job.analyzed||0)/(job.total||522))+'%';const phase={queued:'Başlatıldı',analyzing:'Analiz ediliyor',waiting_data:'Güncel mumlar tamamlanıyor',complete:'Tamamlandı',partial:'Kısmi tamamlandı',error:'Hata'}[job.phase]||job.phase;line.textContent=phase+' · '+(job.checked||0)+'/'+(job.total||522)+' kontrol · '+(job.analyzed||0)+' canlı analiz · '+(job.historical||0)+' geçmiş analiz'+(job.running?' · '+(job.symbol||''):'');if(job.result&&!job.running){const q=job.result;lastManual=q.analyzed+'/'+q.checked+' canlı analiz · '+q.historical+' geçmiş analiz · '+q.history_missing+' mum eksiği · '+q.stream_missing+' akış eksiği · '+((q.elapsed_ms||q.duration_ms)/1000).toFixed(1)+' sn'+(job.phase==='partial'?' | '+(q.partial_reason||'Tam kapsama sağlanmadı.'):'')}if(job.error)lastManual=job.error;}
 async function load(){try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);state=await r.json();job=state.job||job;drawJob();render()}catch(e){$('jobstatus').textContent='Bağlantı hatası: '+e.message;}}
 async function startScan(){if(scanBusy||job?.running)return;scanBusy=true;$('scan').disabled=true;$('jobstatus').textContent='Tarama isteği gönderildi…';$('progress').hidden=false;try{const res=await fetch('/api/scan',{method:'POST'});if(!res.ok)throw Error('HTTP '+res.status);job=await res.json();drawJob();await load()}catch(e){lastManual='Tarama hatası: '+e.message;$('jobstatus').textContent=lastManual;}finally{scanBusy=false;render()}}
 $('scan').onclick=startScan;$('search').oninput=$('filter').onchange=()=>{limit=12;render()};$('more').onclick=()=>{limit+=12;render()};render();load();setInterval(load,2000);setInterval(tick,1000);
@@ -626,14 +804,22 @@ def self_test():
     for p in Path(__file__).parent.glob("sweep_seed_20261211_12*.json"):
         for rows in json.loads(p.read_text()).values():
             assert rows and all(b[0]-a[0]==H for a,b in zip(rows,rows[1:]))
+    q=[(i*Q,100+i*.02,100.2+i*.02,99.8+i*.02,100.05+i*.02,1000) for i in range(MTF_BARS)]
+    assert len(aggregate_quarters(q,2))==120 and len(aggregate_quarters(q,4))==60
+    assert len(aggregate_quarters(q[1:],4))==59
+    assert len(quarter_tail(q,MTF_BARS*Q))==MTF_BARS
+    assert len(quarter_tail(q[:-1],MTF_BARS*Q))==0
+    assert mtf_evaluate(q,MTF_BARS*Q)["mtf"]
+    try:mtf_evaluate(q[:-1],MTF_BARS*Q)
+    except ValueError:pass
+    else:raise AssertionError("missing quarter accepted")
     print("self-test passed; universe",len(COINS),"groups",len(GROUPS),"seeded",len(refreshed))
 if __name__=="__main__":
     if "--self-test" in sys.argv:self_test()
     else:
-        initialize()
+        initialize();mtf_init()
         for i,group in enumerate(GROUPS):
             threading.Thread(target=stream_worker,args=(i,group),daemon=True).start()
-        threading.Thread(target=repair_worker,daemon=True).start()
-        threading.Thread(target=archive_worker,daemon=True).start()
+        threading.Thread(target=mtf_repair_worker,daemon=True).start()
         threading.Thread(target=worker,daemon=True).start()
         ThreadingHTTPServer(("0.0.0.0",int(os.getenv("PORT","8080"))),Handler).serve_forever()
