@@ -3,12 +3,17 @@ import ssl, socket, struct, base64, hashlib, sqlite3
 from pathlib import Path
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, quote
 H=3600000
 TESTED=("ETHUSDT","AVAXUSDT","XRPUSDT")
 UNIVERSE=json.loads(Path(__file__).with_name("sweep_universe.json").read_text())
 COINS=tuple(dict.fromkeys([*TESTED,*UNIVERSE["symbols"]]))
-GROUPS=[COINS[i:i+70] for i in range(0,len(COINS),70)]
+ASCII_COINS=tuple(x for x in COINS if x.isascii())
+UNICODE_COINS=tuple(x for x in COINS if not x.isascii())
+GROUPS=[ASCII_COINS[i:i+70] for i in range(0,len(ASCII_COINS),70)]
+if UNICODE_COINS:GROUPS.append(UNICODE_COINS)
+def stream_path(group):
+    return "/market/stream?streams="+"/".join(quote(x.lower()+"@kline_1h",safe="@_") for x in group)
 WS_BLOCK_UNTIL=0
 WS_CONNECT_LOCK=threading.Lock()
 FEE=.0005
@@ -54,9 +59,11 @@ def initialize():
         db.executescript("CREATE TABLE IF NOT EXISTS candles(s TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(s,t));CREATE TABLE IF NOT EXISTS metadata(k TEXT PRIMARY KEY,v TEXT);")
         old=db.execute("SELECT v FROM metadata WHERE k='rest_block'").fetchone()
         if old:BLOCK_UNTIL=max(BLOCK_UNTIL,int(old[0]))
-        seed=json.loads(Path(__file__).with_name("sweep_seed_20261211.json").read_text())
-        for symbol,rows in seed.items():
-            db.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?,?,?,?)",[(symbol,*b) for b in rows if int(b[0])+H<=now()])
+        for seed_file in sorted(Path(__file__).parent.glob("sweep_seed_*.json")):
+            seed=json.loads(seed_file.read_text())
+            for symbol,rows in seed.items():
+                if symbol not in UNIVERSE_SET:continue
+                db.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?,?,?,?)",[(symbol,*b) for b in rows if int(b[0])+H<=now()])
         for symbol in COINS:
             CACHE[symbol]=list(reversed(db.execute("SELECT t,o,h,l,c,v FROM candles WHERE s=? ORDER BY t DESC LIMIT 1200",(symbol,)).fetchall()))
     persist_block()
@@ -107,7 +114,7 @@ def repair_worker():
 class StreamRejected(Exception):
     def __init__(self,status,headers):self.status=status;self.headers=headers;super().__init__("WebSocket HTTP "+str(status))
 def connect_stream(group):
-    WS_URL="/market/stream?streams="+"/".join(x.lower()+"@kline_1h" for x in group)
+    WS_URL=stream_path(group)
     host="fstream.binance.com"
     raw=socket.create_connection((host,443),timeout=20)
     sock=ssl.create_default_context().wrap_socket(raw,server_hostname=host)
@@ -255,18 +262,20 @@ def evaluate(k,cutoff):
 def scan():
     if not LOCK.acquire(False):return
     try:
-        cutoff=now()//H*H;rows=[];errors={};stream_count=0
+        cutoff=now()//H*H;rows=[];errors={};stream_count=0;live_quotes={};history_count=0
         for symbol in COINS:
             with FEED_LOCK:
                 stamp,live=LIVE.get(symbol,(0,None))
                 hist=[x for x in CACHE.get(symbol,[]) if x[0]<cutoff]
             if not live or now()-stamp>30000 or live[0]!=cutoff:continue
             stream_count+=1
+            live_quotes[symbol]=live[4]
             tail=[]
             for item in reversed(hist):
                 if tail and tail[-1][0]-item[0]!=H:break
                 tail.append(item)
             if len(tail)<299 or tail[0][0]!=cutoff-H:continue
+            history_count+=1
             try:
                 row=evaluate(list(reversed(tail))+[live],cutoff)
                 row.update(symbol=symbol,tested=symbol in TESTED)
@@ -277,16 +286,16 @@ def scan():
         if now()//H*H!=cutoff:return
         errors.update({"WS "+str(k+1):v for k,v in list(STREAM_ERRORS.copy().items())})
         rows.sort(key=lambda x:(x["status"] not in ("NEW_REFERENCE","DISCOVERY"),not x["tested"],-x.get("rr",0),-x["volume_ratio"]))
-        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket",stream_at=STREAM_AT,stream_count=stream_count,analyzed=len(rows),universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS))
+        STATE.update(status="ok" if len(rows)==len(COINS) else "partial" if stream_count else "connecting",rows=rows,errors=errors,updated=now(),cutoff=cutoff,retry_at=0,rest_retry_at=BLOCK_UNTIL if now()<BLOCK_UNTIL else 0,source="Binance WebSocket",stream_at=STREAM_AT,stream_count=stream_count,live_quotes=live_quotes,history_ready=history_count,analyzed=len(rows),universe=list(COINS),total=len(COINS),universe_asof=UNIVERSE["asof"],ws_groups=len(GROUPS))
     finally:LOCK.release()
 def worker():
     while True:
         scan()
         WAKE.wait(15)
         WAKE.clear()
-PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.3</title><style>
+PAGE=r"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a101b"><title>Tolga Futures | Sweep V1.4</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0a101b;color:#eef4fc;font:14px/1.5 system-ui,-apple-system,sans-serif}main{max-width:1040px;margin:auto;padding:20px 16px 48px}header,.flex{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}.brand{font-weight:800;font-size:24px;letter-spacing:-1px}.sub,.muted{color:#93a5bd;font-size:12px}.pill{border:1px solid #30415b;border-radius:20px;padding:5px 10px;font-size:11px;font-weight:700;color:#b9c8dd}.green{color:#4ee4ac}.red{color:#ff7c88}.amber{color:#f8bf65}.blue{color:#8bb6ff}.panel{border:1px solid #24344a;border-radius:16px;background:#121d2d;padding:16px;margin-top:14px}.hero{background:linear-gradient(135deg,#172c43,#101b2c 65%)}h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:-.7px;margin:7px 0}h2{font-size:16px;margin:20px 0 8px}.eyebrow{font-size:10px;font-weight:800;letter-spacing:1.7px;color:#9bb3cf}.big{font-weight:800;font-size:28px;font-variant-numeric:tabular-nums;letter-spacing:-.7px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{background:#101a29;border:1px solid #283950;border-radius:12px;padding:12px}.metric strong{display:block;font-size:21px;margin-top:4px;font-variant-numeric:tabular-nums}.metric .muted{font-size:11px}button{width:100%;border:0;border-radius:10px;padding:13px;font:inherit;font-weight:800;background:#4ee4ac;color:#072719;cursor:pointer;margin-top:12px}button:disabled{background:#27364a;color:#a1b0c4;cursor:default}.coin{margin-top:9px;padding:13px;border:1px solid #283950;border-radius:12px;background:#101a29}.coinname{font-size:17px;font-weight:800}.coinicon{display:inline-grid;place-items:center;background:#26374e;border-radius:10px;width:35px;height:35px;margin-right:9px;color:#bcd8ff;font-size:13px;vertical-align:middle}.levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}.levels div{background:#0a1220;border-radius:8px;padding:8px;overflow-wrap:anywhere}.levels strong{display:block;font-variant-numeric:tabular-nums;font-size:13px}.notice{font-size:12px;color:#a9bad0;margin-top:10px}.bar{height:5px;border-radius:5px;background:#26364c;margin:12px 0;overflow:hidden}.bar i{display:block;height:100%;width:0%;background:#f8bf65}.chart{width:100%;height:100px;margin:10px 0 0}.footer{text-align:center;color:#8093ae;font-size:11px;padding:20px 0}.error{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;color:#f8bf65}.tag{font-size:11px;font-weight:700;padding:4px 7px;border-radius:6px;background:#1c2c40}.sp{margin-top:8px} @media(min-width:700px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.layout{display:grid;grid-template-columns:1.3fr 1fr;gap:14px}.layout h2{margin-top:14px}}
-</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.3</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
+</style></head><body><main><header><div><div class="brand">TOLGA<span class="green"> FUTURES</span></div><div class="sub">SWEEP ENGINE · V1.4</div></div><span class="pill" id="connection">BAĞLANIYOR</span></header>
 <section class="panel hero"><div class="eyebrow">CANLI RADAR · SANAL İZLEME</div><h1 id="headline">Veri bekleniyor</h1><p id="explain" class="muted">Binance WebSocket · 1 saat / 4 saat teyit</p><div class="sp"><div class="big amber" id="timer">—</div><div class="muted" id="retry"></div></div><div class="bar" id="progress" hidden><i></i></div><button id="scan" disabled>Şimdi Tara</button><div class="flex sp"><span class="muted" id="updated">Son tarama: —</span><span class="muted" id="coverage">0 / 522 coin</span></div><div id="errors" class="error"></div></section>
 <div class="grid sp"><div class="metric"><span class="muted">TEST EDİLMİŞ REFERANS</span><strong id="fresh" class="green">—</strong></div><div class="metric"><span class="muted">LONG / SHORT</span><strong id="sides">—</strong></div><div class="metric"><span class="muted">KEŞİF ADAYI</span><strong id="discovery">—</strong></div><div class="metric"><span class="muted">CANLI VERİ</span><strong id="streamcount">—</strong></div></div>
 <div class="layout"><div><h2>Sinyal radarı <span class="muted">· USDT-M sürekli</span></h2><div class="flex sp"><input id="search" placeholder="Coin ara (BTC, SOL...)" style="background:#101a29;color:#eef4fc;border:1px solid #30415b;border-radius:8px;padding:10px;flex:1;min-width:100px"><select id="filter" style="background:#101a29;color:#eef4fc;padding:10px;border:1px solid #30415b;border-radius:8px"><option value="signals">Adaylar + test edilen</option><option value="all">Tüm sözleşmeler</option><option value="discovery">Keşif adayları</option></select></div><div id="rows"></div><button id="more" hidden>Daha fazla göster</button><p class="notice">Yalnızca kapanmış mumla hesaplanan referanslar gösterilir. Geç giriş ve TP/SL görülen adaylar yeni sinyal sayılmaz. Canlı işlem geçmişi henüz kaydedilmiyor.</p></div>
@@ -296,8 +305,8 @@ const $=id=>document.getElementById(id),coins=['ETHUSDT','AVAXUSDT','XRPUSDT'],n
 const fmt=x=>Number.isFinite(x)?Number(x).toLocaleString('tr-TR',{maximumSignificantDigits:7}):'—';
 const dt=x=>new Date(x).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'});
 function el(tag,cls,txt){let e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
-function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?'VERİ AKTİF':'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?'Tüm USDT-M radar · 1s / 4s':'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';$('timer').textContent=blocked?'—':valid?'AKTİF':'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama talebi gönderildi':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid?fresh.length:'—';$('sides').textContent=valid?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
-for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);if(!r){box.append(el('p','notice',blocked?'API beklemede · veri yok':'Güncel akış / yeterli mum geçmişi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}$('rows').append(box)}tick()}
+function render(){let s=state||{status:'starting',rows:[],errors:{}},blocked=s.status==='cooldown',stale=!!(s.updated&&Date.now()-s.updated>180000),valid=!blocked&&!stale&&(s.status==='ok'||s.status==='partial'),rows=valid?s.rows:[],fresh=rows.filter(r=>r.status==='NEW_REFERENCE');$('connection').textContent=blocked?'API BEKLEME':valid?(s.analyzed?'RADAR AKTİF':'AKIŞ AKTİF'):'WS BAĞLANIYOR';$('connection').className='pill '+(blocked?'amber':valid?'green':'muted');$('headline').textContent=blocked?'Binance erişim beklemesi':valid?(s.analyzed?(fresh.length?'Yeni referans mevcut':'WebSocket radar çalışıyor'):'Canlı akış var · geçmiş mum bekleniyor'):'Canlı veri bekleniyor';$('explain').textContent=blocked?'418 koruması aktif · yeni istek gönderilmiyor':valid?('Tüm USDT-M · '+(s.analyzed||0)+' analiz hazır'):'WebSocket verisi ve kapanmış mumlar doğrulanana kadar sinyal yok.';$('retry').textContent=s.rest_retry_at?'REST onarım beklemesi: '+dt(s.rest_retry_at)+' · WebSocket ayrı akış':'';$('timer').textContent=blocked?'—':valid?(s.analyzed?'ANALİZ':'VERİ AKIŞI'):'—';$('scan').disabled=blocked||scanBusy||s.status==='starting';$('scan').textContent=blocked?'Binance bekleme süresinde':scanBusy?'Tarama talebi gönderildi':'Şimdi Tara';$('updated').textContent='Son tarama: '+(s.updated?dt(s.updated):'—');$('coverage').textContent=(s.analyzed||0)+' / '+(s.total||522)+' analiz';$('streamcount').textContent=(s.stream_count||0)+' / '+(s.total||522);$('discovery').textContent=valid&&s.analyzed?rows.filter(x=>x.status==='DISCOVERY').length:'—';$('fresh').textContent=valid&&s.analyzed?fresh.length:'—';$('sides').textContent=valid&&s.analyzed?fresh.filter(x=>x.side==='LONG').length+' / '+fresh.filter(x=>x.side==='SHORT').length:'—';$('errors').textContent=blocked?'':Object.values(s.errors||{}).join(' · ');$('rows').replaceChildren();let universe=s.universe||coins,q=$('search').value.trim().toUpperCase(),f=$('filter').value,bySymbol=new Map(rows.map(r=>[r.symbol,r]));let ordered=[...new Set([...rows.map(r=>r.symbol),...universe])].filter(x=>x.includes(q)).filter(x=>q||f==='all'||(f==='discovery'?bySymbol.get(x)?.status==='DISCOVERY':coins.includes(x)||['NEW_REFERENCE','DISCOVERY'].includes(bySymbol.get(x)?.status)));$('more').hidden=ordered.length<=limit;
+for(let symbol of ordered.slice(0,limit)){let r=rows.find(x=>x.symbol===symbol),box=el('article','coin'),top=el('div','flex'),name=el('div','coinname');name.append(el('span','coinicon',(names[symbol]||symbol.replace(/USDT$/,'')).slice(0,5)),document.createTextNode(symbol.replace(/USDT$/,'')+'/USDT'));top.append(name,el('span','tag '+(r?.side==='LONG'?'green':r?.side==='SHORT'?'red':'muted'),r?.side||'—'));box.append(top);if(!r){const p=valid?s.live_quotes?.[symbol]:undefined;if(Number.isFinite(p))box.append(el('strong','sp',fmt(p)));box.append(el('p','notice',blocked?'API beklemede · veri yok':Number.isFinite(p)?'Canlı fiyat mevcut · 299 kapanmış mum bekleniyor':'Güncel WebSocket verisi bekleniyor'));}else{box.append(el('div','flex sp'));box.lastChild.append(el('strong','',fmt(r.price)),el('span','muted',({UP:'Yükselen',DOWN:'Düşen',RANGE:'Yatay'}[r.regime])+' · '+r.volume_ratio.toFixed(2)+'x hacim'));box.append(el('p','notice',({NO_SIGNAL:'Sinyal yok',NEW_REFERENCE:'Yeni referans · kağıt izleme',DISCOVERY:'Keşif adayı · geçmiş testi yok',REFERENCE_ONLY:'Geç giriş · takip dışı',LEVEL_TOUCHED:'TP/SL seviyesi görüldü · takip dışı'}[r.status])));if(!r.tested)box.append(el('p','notice','Deneysel · bu coin için geçmiş strateji doğrulaması yok.'));if(r.side){let levels=el('div','levels');for(let [label,value,cls] of [['Giriş ref.',r.entry,''],['TP',r.tp,'green'],['SL',r.sl,'red']]){let a=el('div');a.append(el('span','muted',label),el('strong',cls,fmt(value)));levels.append(a)}box.append(levels,el('p','notice','Risk / ödül: 1 : '+r.rr.toFixed(2)))}}$('rows').append(box)}tick()}
 function tick(){if(state?.status==='cooldown'&&state.retry_at){let n=Math.max(0,Math.ceil((state.retry_at-Date.now())/1000));$('timer').textContent=[Math.floor(n/3600),Math.floor(n%3600/60),n%60].map(x=>String(x).padStart(2,'0')).join(':');}}
 async function load(){try{let r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);state=await r.json();render()}catch(e){state={status:'error',rows:[],errors:{network:e.message}};render()}}
 $('scan').onclick=async()=>{if(scanBusy||state?.status==='cooldown')return;scanBusy=true;render();try{await fetch('/api/scan',{method:'POST'});await load()}finally{scanBusy=false;render()}};$('search').oninput=$('filter').onchange=()=>{limit=30;render()};$('more').onclick=()=>{limit+=30;render()};render();load();setInterval(load,5000);setInterval(tick,1000);
@@ -332,7 +341,11 @@ def self_test():
     seed=json.loads(Path(__file__).with_name("sweep_seed_20261211.json").read_text())
     assert all(len(seed[c])>=300 and all(b[0]-a[0]==H for a,b in zip(seed[c],seed[c][1:])) for c in TESTED)
     assert len(COINS)==len(set(COINS)) and all(len(g)<=70 for g in GROUPS) and sum(map(len,GROUPS))==len(COINS)
-    print("self-test passed; universe",len(COINS),"groups",len(GROUPS))
+    assert all(stream_path(g).isascii() for g in GROUPS)
+    assert all(x.isascii() for g in GROUPS[:-1] for x in g) if UNICODE_COINS else True
+    refreshed=json.loads(Path(__file__).with_name("sweep_seed_20261211_09.json").read_text())
+    assert all(len(v)>=300 and all(b[0]-a[0]==H for a,b in zip(v,v[1:])) for v in refreshed.values())
+    print("self-test passed; universe",len(COINS),"groups",len(GROUPS),"seeded",len(refreshed))
 if __name__=="__main__":
     if "--self-test" in sys.argv:self_test()
     else:
