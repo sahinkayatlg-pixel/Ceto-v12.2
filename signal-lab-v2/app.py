@@ -1,4 +1,5 @@
-import os,time,json,threading,uuid,math,base64,hmac
+import os,time,json,threading,uuid,math,base64,hmac,re
+from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
@@ -6,6 +7,8 @@ from urllib.parse import urlparse
 from engine import signal,radar,exit_reason,STEP
 from market import universe,live,get,cooldown_status,cooldown_remaining
 ROOT=Path(__file__).parent; DATA=Path(os.getenv('DATA_DIR',str(ROOT/'data'))); DATA.mkdir(parents=True,exist_ok=True)
+PUBLIC=os.getenv('PUBLIC_RADAR')=='1'
+SCAN_INTERVAL=300_000
 L=threading.RLock(); state={'running':False,'done':0,'total':0,'errors':0,'error':'','signals':[],'radar':[],'finished':None,'mode':'pullback','ok':0,'groups':[],'results':[],'active_group':None}
 try: positions=json.loads((DATA/'positions.json').read_text())
 except FileNotFoundError: positions=[]
@@ -98,9 +101,22 @@ def monitor():
                         if old['id']==p['id'] and old['status']=='TAKİPTE': positions[i]=p; save(); break
         time.sleep(60)
 class Handler(BaseHTTPRequestHandler):
+    def browser_id(self):
+        if not PUBLIC: return 'private'
+        if not hasattr(self,'_browser'):
+            try:
+                jar=SimpleCookie(self.headers.get('Cookie','')); token=jar['radar_session'].value
+                if not re.fullmatch(r'[a-f0-9]{32}',token): raise ValueError()
+                self._browser=token
+            except (KeyError,ValueError): self._browser=uuid.uuid4().hex; self._new_browser=True
+        return self._browser
+    def cookie_header(self):
+        if PUBLIC and getattr(self,'_new_browser',False):
+            self.send_header('Set-Cookie',f'radar_session={self._browser}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000')
     def send(self,obj,status=200):
-        b=json.dumps(obj,ensure_ascii=False,allow_nan=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
+        b=json.dumps(obj,ensure_ascii=False,allow_nan=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
     def authorized(self):
+        if PUBLIC: self.browser_id(); return True
         password=os.getenv('RADAR_PASSWORD','')
         if not password:
             if os.getenv('RENDER') or os.getenv('RAILWAY_ENVIRONMENT_ID'): self.send({'error':'RADAR_PASSWORD yapılandırılmadı'},503); return False
@@ -115,10 +131,10 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/health': return self.send({'ok':True,'market_blocked':bool(cooldown_remaining())})
         if not self.authorized(): return
         if path=='/':
-            b=(ROOT/'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
+            b=(ROOT/'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
         elif path=='/api/state':
             with L:
-                v={**state,'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':positions,'server_time':int(time.time()*1000)}; self.send(v)
+                v={**state,'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.send(v)
         else: self.send({'error':'Bulunamadı'},404)
     def do_POST(self):
         if not self.authorized(): return
@@ -128,17 +144,20 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/scan':
                     if state['running']: return self.send({'error':'Tarama zaten çalışıyor'},409)
                     if cooldown_remaining(): return self.send({'error':cooldown_status()},429)
+                    if PUBLIC and state['finished'] and int(time.time()*1000)-state['finished']<SCAN_INTERVAL: return self.send({'error':'Kota koruması: yeni tarama için önceki tarama bitiminden itibaren 5 dakika bekleyin.'},429)
                     mode=d.get('mode','pullback'); assert mode in ('both','breakout','pullback')
                     state.update(running=True,done=0,total=0,ok=0,errors=0,error='',signals=[],radar=[],results=[],groups=new_groups(),active_group=None,finished=None,mode=mode); threading.Thread(target=scan,args=(mode,),daemon=True).start()
                 elif path=='/api/track':
                     s=next((s for s in state['signals'] if s['symbol']==d.get('symbol') and s['signal_t']==d.get('signal_t') and s['tf']==d.get('tf')),None)
                     if not s or int(time.time()*1000)>=s['expires'] or not s['liquid']: return self.send({'error':'Sinyal süresi geçti veya likidite filtresini geçmedi; yeniden tara'},400)
-                    if any(p['symbol']==s['symbol'] and p['status']!='KAPALI' for p in positions): return self.send({'error':'Bu coin zaten takipte'},409)
+                    owner=self.browser_id()
+                    if PUBLIC and (sum(p['status']=='TAKİPTE' for p in positions)>=12 or sum(p.get('owner')==owner and p['status']=='TAKİPTE' for p in positions)>=3): return self.send({'error':'Kota koruması: aktif takip sınırı doldu'},429)
+                    if any(p['symbol']==s['symbol'] and p['status']!='KAPALI' and (not PUBLIC or p.get('owner')==owner) for p in positions): return self.send({'error':'Bu coin zaten takipte'},409)
                     entry=float(d.get('entry',s['entry'])); q=1 if s['side']=='LONG' else -1; assert math.isfinite(entry) and entry>0 and q*(entry-s['stop'])>0 and q*(s['tp']-entry)>0 and abs(s['tp']-entry)>=1.2*abs(entry-s['stop'])
                     bars=int(d.get('bars',s['bars'])); assert 1<=bars<=192
-                    positions.append({**s,'entry':entry,'bars':bars,'id':uuid.uuid4().hex,'started':int(time.time()*1000),'status':'TAKİPTE','reason':'','last':entry,'pnl_pct':0,'error':'','updated':None}); save()
+                    positions.append({**s,'owner':owner,'entry':entry,'bars':bars,'id':uuid.uuid4().hex,'started':int(time.time()*1000),'status':'TAKİPTE','reason':'','last':entry,'pnl_pct':0,'error':'','updated':None}); save()
                 elif path=='/api/close':
-                    p=next(p for p in positions if p['id']==d['id']); p['status']='KAPALI'; p['closed']=int(time.time()*1000); save()
+                    p=next(p for p in positions if p['id']==d['id'] and (not PUBLIC or p.get('owner')==self.browser_id())); p['status']='KAPALI'; p['closed']=int(time.time()*1000); save()
                 else: return self.send({'error':'Bulunamadı'},404)
             self.send({'ok':True})
         except Exception as e: self.send({'error':str(e) or 'Geçersiz fiyat, risk/getiri veya süre'},400)
