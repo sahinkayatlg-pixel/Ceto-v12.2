@@ -5,7 +5,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from urllib.parse import urlparse
 from lab_engine import signal,radar,radar_reason,exit_reason,STEP
-from lab_market import universe,live,get,cooldown_status,cooldown_remaining,stream_status,radar_row
+from lab_market import universe,live,get,cooldown_status,cooldown_remaining,stream_status,radar_row,closed_since,btc_direction
 ROOT=Path(__file__).parent; DATA=Path(os.getenv('DATA_DIR','/data/signal-lab')); DATA.mkdir(parents=True,exist_ok=True)
 PUBLIC=True
 SCAN_INTERVAL=300_000
@@ -15,11 +15,107 @@ except FileNotFoundError: positions=[]
 try: radar_book=json.loads((DATA/'radar.json').read_text())
 except (OSError,ValueError): radar_book={}
 if not isinstance(radar_book,dict): radar_book={}
+try: signal_book=json.loads((DATA/'signals.json').read_text())
+except (OSError,ValueError): signal_book={}
+if not isinstance(signal_book,dict):signal_book={}
+prices_now={}
+btc_market={'price':None,'price_time':None,'directions':{},'error':''}
+SIGNAL_BATCH=12
+signal_retry={}
 RADAR_RECHECK=60
 RADAR_BATCH=12
 radar_retry={}
 def save():
     p=DATA/'positions.tmp'; p.write_text(json.dumps(positions,ensure_ascii=False,allow_nan=False)); p.replace(DATA/'positions.json')
+def save_signals():
+    p=DATA/'signals.tmp';p.write_text(json.dumps(signal_book,ensure_ascii=False,allow_nan=False));p.replace(DATA/'signals.json')
+def signal_key(s):return f"{s['symbol']}:{s['tf']}"
+def terminal(s):return s.get('status') in ('TP','SL')
+def keep_signals(items):
+    # One unresolved candidate per symbol / time frame. Original prices never move.
+    with L:
+        changed=False
+        for item in items:
+            if not item.get('liquid'):continue
+            k=signal_key(item);old=signal_book.get(k)
+            if old and (not terminal(old) or item['signal_t']<=old['signal_t'] or item['signal_t']<old.get('closed',0)):continue
+            signal_book[k]=dict(item,status='AKTİF',cursor=item['signal_t'],error='',closed=None)
+            changed=True
+        if changed:save_signals()
+def price_snapshot(symbol,now):
+    p=prices_now.get(symbol)
+    return (p[0],p[1]) if p and now-p[1]<=120000 else (None,p[1] if p else None)
+def signal_snapshot():
+    now=int(time.time()*1000)
+    out=[]
+    for old in signal_book.values():
+        if terminal(old):continue
+        p,t=price_snapshot(old['symbol'],now)
+        r=dict(old,last=p,price_time=t)
+        q=1 if r['side']=='LONG' else -1
+        pending=p is None or now//STEP*STEP>r['cursor'] or bool(r.get('error'))
+        outside=p is not None and (q*(p-r['stop'])<=0 or q*(p-r['tp'])>=0)
+        r['status']='TEYİT BEKLİYOR' if pending or outside else 'AKTİF'
+        r['entry_ready']=not pending and not outside and abs(r['tp']-p)>=1.2*abs(p-r['stop'])
+        out.append(r)
+    return sorted(out,key=lambda s:-s['score'])
+def verify_touches(s,rows):
+    q=1 if s['side']=='LONG' else -1
+    for r in rows:
+        stop=float(r[3])<=s['stop'] if q==1 else float(r[2])>=s['stop']
+        tp=float(r[2])>=s['tp'] if q==1 else float(r[3])<=s['tp']
+        s['cursor']=int(r[6])+1
+        if stop or tp:
+            s.update(status='SL' if stop else 'TP',closed=s['cursor'],reason='Aynı mumda TP ve SL; sıra bilinmiyor, ihtiyatlı SL' if stop and tp else 'Kapanmış mumda seviye teması')
+            break
+    return s
+def fixed_monitor():
+    while True:
+        now=int(time.time()*1000)
+        try:
+            if not cooldown_remaining():
+                ticks=get('/fapi/v1/ticker/24hr')
+                with L:
+                    for x in ticks:
+                        p=float(x['lastPrice']); stamp=int(x.get('closeTime',0))
+                        if math.isfinite(p) and p>0 and 0<=now-stamp+5000<=180000:prices_now[x['symbol']]=(p,stamp)
+                    btc_market['price'],btc_market['price_time']=price_snapshot('BTCUSDT',int(time.time()*1000))
+                    btc_market['error']=''
+                    dirs=btc_market['directions']
+                if any(dirs.get(tf,{}).get('asof')!=now//ms*ms for tf,ms in [('4h',16*STEP),('1d',96*STEP)]):
+                    try:
+                        d=btc_direction(now)
+                        with L:btc_market['directions']=d
+                    except Exception as e:
+                        with L:btc_market['error']='BTC yön teyidi: '+str(e)[:140]
+                with L:
+                    due=sorted((dict(s) for s in signal_book.values() if not terminal(s) and s['cursor']<now//STEP*STEP and now>=signal_retry.get(signal_key(s),0)),key=lambda s:s['cursor'])[:SIGNAL_BATCH]
+                for s in due:
+                    if cooldown_remaining():break
+                    k=signal_key(s)
+                    try:
+                        rows,_=closed_since(s['symbol'],s['cursor'],now)
+                        verify_touches(s,rows);s['error']=''
+                        with L:
+                            old=signal_book.get(k)
+                            if old and old['signal_t']==s['signal_t'] and not terminal(old):
+                                signal_book[k]=s;save_signals()
+                            signal_retry.pop(k,None)
+                    except Exception as e:
+                        msg=str(e)[:160]
+                        with L:
+                            old=signal_book.get(k)
+                            if old and old['signal_t']==s['signal_t']:old['error']=msg
+                            signal_retry[k]=int(time.time()*1000)+300000
+                        if any(x in msg for x in ('418','429','451','403','bekleme')):break
+        except Exception as e:
+            with L:btc_market['error']=str(e)[:160]
+        time.sleep(60)
+def market_snapshot():
+    now=int(time.time()*1000)
+    r=dict(btc_market);r['price'],r['price_time']=price_snapshot('BTCUSDT',now)
+    r['directions']={tf:dict(d,stale=d['asof']!=now//ms*ms) for tf,ms in [('4h',16*STEP),('1d',96*STEP)] if (d:=r['directions'].get(tf))}
+    return r
 def save_radar():
     p=DATA/'radar.tmp'; p.write_text(json.dumps(radar_book,ensure_ascii=False,allow_nan=False)); p.replace(DATA/'radar.json')
 def apply_radar(symbol,row,candidate,volume,group):
@@ -111,7 +207,7 @@ def scan(mode):
                         try:
                             sig,pump,liquid=f.result()
                             with L:
-                                state['signals'].extend(sig); state['radar'].extend(pump)
+                                keep_signals(sig); state['signals'].extend(sig); state['radar'].extend(pump)
                                 g['ok']+=1; g['signals']+=len(sig); g['radar']+=len(pump); g['low_volume']+=not liquid
                                 state['ok']+=1
                                 state['results'].append(dict(symbol=sym,group=gi+1,status='OK',signals=len(sig),radar=len(pump),liquid=liquid))
@@ -199,7 +295,7 @@ class LabRoutes:
             b=(ROOT/'lab_index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
         elif path=='/api/state':
             with L:
-                v={**state,'feed':stream_status(),'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':radar_snapshot(),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.lab_send(v)
+                v={**state,'feed':stream_status(),'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':signal_snapshot(),'btc':market_snapshot(),'radar':radar_snapshot(),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.lab_send(v)
         else: self.lab_send({'error':'Bulunamadı'},404)
     def lab_post(self):
         if not self.lab_authorized(): return
@@ -213,8 +309,8 @@ class LabRoutes:
                     mode=d.get('mode','pullback'); assert mode in ('both','breakout','pullback')
                     state.update(running=True,done=0,total=0,ok=0,errors=0,error='',signals=[],radar=[],results=[],groups=new_groups(),active_group=None,finished=None,mode=mode); threading.Thread(target=scan,args=(mode,),daemon=True).start()
                 elif path=='/api/track':
-                    s=next((s for s in state['signals'] if s['symbol']==d.get('symbol') and s['signal_t']==d.get('signal_t') and s['tf']==d.get('tf')),None)
-                    if not s or int(time.time()*1000)>=s['expires'] or not s['liquid']: return self.lab_send({'error':'Sinyal süresi geçti veya likidite filtresini geçmedi; yeniden tara'},400)
+                    s=next((s for s in signal_snapshot() if s['symbol']==d.get('symbol') and s['signal_t']==d.get('signal_t') and s['tf']==d.get('tf')),None)
+                    if not s or not s['entry_ready']: return self.lab_send({'error':'Sinyal kapandı, veri teyidi bekliyor veya güncel fiyat risk/getiri şartını karşılamıyor.'},400)
                     owner=self.browser_id()
                     if PUBLIC and (sum(p['status']=='TAKİPTE' for p in positions)>=12 or sum(p.get('owner')==owner and p['status']=='TAKİPTE' for p in positions)>=3): return self.lab_send({'error':'Kota koruması: aktif takip sınırı doldu'},429)
                     if any(p['symbol']==s['symbol'] and p['status']!='KAPALI' and (not PUBLIC or p.get('owner')==owner) for p in positions): return self.lab_send({'error':'Bu coin zaten takipte'},409)
@@ -229,6 +325,7 @@ class LabRoutes:
 def start_monitor():
     threading.Thread(target=monitor,daemon=True).start()
     threading.Thread(target=radar_monitor,daemon=True).start()
+    threading.Thread(target=fixed_monitor,daemon=True).start()
 
 def radar_selftest():
     global radar_book,DATA
@@ -256,3 +353,25 @@ def radar_selftest():
             assert json.loads((DATA/'radar.json').read_text())['TESTUSDT']['previous_score']==75
     finally:radar_book,DATA=saved_book,saved_data
     print('RADAR LIFECYCLE SELFTEST PASS',flush=True)
+
+def fixed_selftest():
+    global signal_book,DATA
+    from tempfile import TemporaryDirectory
+    old_book,old_data=signal_book,DATA
+    try:
+        with TemporaryDirectory() as folder:
+            DATA=Path(folder);signal_book={}
+            t=int(time.time()*1000)//STEP*STEP
+            s=dict(symbol='TESTUSDT',tf=15,signal_t=t-2*STEP,entry=10.,tp=12.,stop=9.,side='LONG',liquid=True,score=85)
+            keep_signals([s]);keep_signals([dict(s,entry=11.,signal_t=t-STEP)])
+            a=signal_book['TESTUSDT:15']
+            assert a['entry']==10. and len(signal_snapshot())==1
+            verify_touches(a,[[t-2*STEP,10,11,9.5,10,0,t-STEP-1]])
+            assert not terminal(a)
+            verify_touches(a,[[t-STEP,10,12,8,10,0,t-1]])
+            assert a['status']=='SL' and not signal_snapshot()
+            s=dict(s,signal_t=t)
+            keep_signals([s]);assert signal_book['TESTUSDT:15']['status']=='AKTİF'
+            assert json.loads((DATA/'signals.json').read_text())['TESTUSDT:15']['entry']==10.
+    finally:signal_book,DATA=old_book,old_data
+    print('FIXED SIGNAL SELFTEST PASS',flush=True)
