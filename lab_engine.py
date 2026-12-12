@@ -49,6 +49,30 @@ def radar(r):
     if c>r.hi and c-r.hi<=0.75*a and r.vr>=2 and c>r.o and r.rsi<=78:
         return {'kind':'KIRILIM','score':min(95,round(60+10*min(r.vr,3))),'trigger':float(r.hi),'volume':float(r.vr),'atrpct':100*a/c}
     return None
+def radar_reason(r,previous_kind):
+    """Describe actual failed gates; do not invent a probability or a new score."""
+    a,c=r.atr,r.c
+    if not all(np.isfinite(x) for x in (a,c,r.hi,r.vr,r.rsi,r.o)) or a<=0 or c<=0:
+        return None
+    near=(r.hi-c)/a
+    compression=r.atr/r.atrbase if r.atrbase>0 else np.nan
+    if previous_kind=='HAZIRLIK':
+        failures=[]
+        if not 0<=near<=.7: failures.append('Dirence yakınlık koşulu bozuldu')
+        if not np.isfinite(compression): return None
+        if compression>1.05: failures.append('Sıkışma koşulu bozuldu')
+        if r.vr<1.35: failures.append(f'Hacim {r.vr:.2f}x; gereken 1.35x')
+        if c<=r.o: failures.append('Pozitif mum kapanışı yok')
+        if not 52<=r.rsi<=70: failures.append(f'RSI {r.rsi:.1f}; hazırlık aralığı 52–70')
+        if trend(r,'m30_')<0: failures.append('30 dk trendi aşağı döndü')
+    else:
+        failures=[]
+        if c<=r.hi: failures.append('Kırılım teyidi yok; güncel direnç üzerinde kapanmadı')
+        elif c-r.hi>.75*a: failures.append('Kırılım bölgesinden fazla uzaklaştı')
+        if r.vr<2: failures.append(f'Hacim {r.vr:.2f}x; gereken 2.00x')
+        if c<=r.o: failures.append('Pozitif mum kapanışı yok')
+        if r.rsi>78: failures.append(f'RSI {r.rsi:.1f}; üst sınır 78')
+    return '; '.join(failures) or 'Radar koşulları artık birlikte sağlanmıyor'
 def signal(r,mode='both'):
     a,c=r.atr,r.c
     if not np.isfinite(a) or a<=0 or c<=0 or not .0015<=a/c<=.06: return None
