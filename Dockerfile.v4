@@ -4,7 +4,7 @@ COPY requirements-v4.txt .
 RUN pip install --no-cache-dir -r requirements-v4.txt
 COPY guardian_v4.py guardian_v52.py pump_radar_service.py shared_market.py lab_engine.py lab_market.py lab_routes.py lab_index.html .
 ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-RUN python -m py_compile guardian_v52.py shared_market.py pump_radar_service.py lab_engine.py lab_market.py lab_routes.py && python guardian_v52.py --self-test && DATA_DIR=/tmp/radar-build-test python -c 'import lab_routes; lab_routes.radar_selftest()'
+RUN python -m py_compile guardian_v52.py shared_market.py pump_radar_service.py lab_engine.py lab_market.py lab_routes.py && python guardian_v52.py --self-test && DATA_DIR=/tmp/radar-build-test python -c 'import lab_routes; lab_routes.radar_selftest(); lab_routes.fixed_selftest()'
 ENV CETO_V52_DB=/data/guardian_v52.sqlite PUMP_DB=/data/pump_v1.sqlite CETO_MARKET_DIR=/data/market PYTHONUNBUFFERED=1 PORT=10000
 EXPOSE 10000
 CMD ["python","guardian_v52.py"]
