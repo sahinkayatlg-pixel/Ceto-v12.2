@@ -1037,6 +1037,7 @@ def selftest():
 # Both engines share one market client and one rate limit, but keep separate ledgers.
 import shared_market as market
 import pump_radar_service as pump
+import lab_routes as signal_lab
 
 # V18 research radar: read-only, bounded symbol universe, shared market limiter.
 V18_SYMBOLS=set("BTCUSDT NEARUSDT AVAXUSDT XRPUSDT SUIUSDT SOLUSDT BNBUSDT TRXUSDT LINKUSDT ETHUSDT DOGEUSDT".split())
@@ -1066,7 +1067,7 @@ def v18_market_data(path):
         except Exception:pass
     return dict(symbol=s,bars=bars,oi=oi,cutoff=cutoff)
 
-class CombinedHandler(v4.Handler):
+class CombinedHandler(signal_lab.LabRoutes,v4.Handler):
     def _pump_route(self, method):
         path=v4.route(self.path)
         if path not in ("/pump","/pump/api/radar","/pump/api/scan"):return False
@@ -1088,6 +1089,7 @@ class CombinedHandler(v4.Handler):
         return True
     def send(self,*args,**kwargs):return pump.Handler.send(self,*args,**kwargs)
     def do_GET(self):
+        if v4.route(self.path) in ("/signal-lab","/signal-lab/","/signal-lab/api/state"):return self.lab_get()
         if v4.route(self.path)=="/v18/adaptive":
             return self.send(V181_PAGE.encode(),"text/html; charset=utf-8")
         if v4.route(self.path)=="/v18":
@@ -1106,8 +1108,10 @@ class CombinedHandler(v4.Handler):
             return self.send(json.dumps(market.status()).encode(),"application/json")
         if not self._pump_route("GET"):super().do_GET()
     def do_HEAD(self):
+        if v4.route(self.path) in ("/signal-lab","/signal-lab/","/signal-lab/api/state"):return self.lab_head()
         if not self._pump_route("HEAD"):super().do_HEAD()
     def do_POST(self):
+        if v4.route(self.path) in ("/signal-lab/api/scan","/signal-lab/api/track","/signal-lab/api/close"):return self.lab_post()
         if not self._pump_route("POST"):super().do_POST()
 
 def replay_saved_signals():
@@ -1418,7 +1422,9 @@ if __name__=="__main__":
         assert v4.route("/pump/api/scan?x=1")=="/pump/api/scan"
     else:
         v4.PAGE=v4.PAGE.replace('</h1>','</h1><p><a href="/v18">V18 Akış Laboratuvarı (deneysel) →</a></p>',1)
+        v4.PAGE=v4.PAGE.replace("</h1>",'</h1><p><a href="/signal-lab">Signal Lab · 1D / 4H → 15M / 30M / 1H</a></p>',1)
         init();pump.init();market.install(v4)
+        signal_lab.start_monitor()
         print("F1 F2 F3 INDEPENDENT PAPER ACTIVE; no real orders",flush=True)
         threading.Thread(target=collector,daemon=True).start()
         threading.Thread(target=pump.worker,daemon=True).start()
