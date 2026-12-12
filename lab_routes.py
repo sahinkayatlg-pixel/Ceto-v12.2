@@ -58,12 +58,14 @@ def radar_monitor():
             with L:
                 due=sorted((dict(x) for x in radar_book.values() if x['status']!='İPTAL' and now>=x['asof']+STEP and now>=radar_retry.get(x['symbol'],0)),key=lambda x:x['asof'])[:RADAR_BATCH]
             if due and not cooldown_remaining():
+                volumes={x['symbol']:float(x['quoteVolume']) for x in get('/fapi/v1/ticker/24hr')}
                 for old in due:
                     if cooldown_remaining():break
                     s=old['symbol']
                     try:
                         row=radar_row(s,int(time.time()*1000))
-                        apply_radar(s,row,radar(row),old['quote_volume'],old['group'])
+                        if s not in volumes:raise RuntimeError('Güncel hacim verisi yok')
+                        apply_radar(s,row,radar(row),volumes[s],old['group'])
                         with L:radar_retry.pop(s,None)
                     except Exception as e:
                         msg=str(e)[:180]
@@ -227,3 +229,30 @@ class LabRoutes:
 def start_monitor():
     threading.Thread(target=monitor,daemon=True).start()
     threading.Thread(target=radar_monitor,daemon=True).start()
+
+def radar_selftest():
+    global radar_book,DATA
+    from types import SimpleNamespace
+    from tempfile import TemporaryDirectory
+    saved_book,saved_data=radar_book,DATA
+    try:
+        with TemporaryDirectory() as folder:
+            DATA=Path(folder);radar_book={}
+            t=int(time.time()*1000)//STEP*STEP
+            row=SimpleNamespace(end=t-STEP-1,atr=1.,c=99.5,hi=100.,atrbase=1.,vr=3.,o=99.,rsi=60.)
+            row.m30_c=3.;row.m30_e=2.;row.m30_s=1.
+            class R(SimpleNamespace):
+                def __getitem__(self,k):return getattr(self,k)
+            row=R(**vars(row))
+            apply_radar('TESTUSDT',row,radar(row),2e6,1)
+            assert radar_snapshot()[0]['status']=='TAKİPTE'
+            assert radar_snapshot()[0]['score']==85
+            row.end=t-1;row.vr=2.
+            apply_radar('TESTUSDT',row,radar(row),2e6,1)
+            assert radar_book['TESTUSDT']['score']==75 and radar_book['TESTUSDT']['previous_score']==85
+            row.end+=STEP;row.vr=.5
+            apply_radar('TESTUSDT',row,radar(row),2e6,1)
+            assert radar_book['TESTUSDT']['status']=='İPTAL' and 'Hacim' in radar_book['TESTUSDT']['reason']
+            assert json.loads((DATA/'radar.json').read_text())['TESTUSDT']['previous_score']==75
+    finally:radar_book,DATA=saved_book,saved_data
+    print('RADAR LIFECYCLE SELFTEST PASS',flush=True)
