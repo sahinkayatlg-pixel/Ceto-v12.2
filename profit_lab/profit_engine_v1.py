@@ -35,6 +35,7 @@ def replay(klines, start_ms, current_price=None, observed_high=None, observed_lo
     equity=peak=100.0
     drawdown=0.0
     trades=[]
+    hit1=False
     for i,(t,o,h,l,c,v) in enumerate(b):
         t4,td=t//(4*HOUR),t//(24*HOUR)
         if g4 is not None and g4[0]!=t4:
@@ -58,9 +59,12 @@ def replay(klines, start_ms, current_price=None, observed_high=None, observed_lo
                 equity*=1+0.1*ret
                 peak=max(peak,equity)
                 drawdown=max(drawdown,(peak-equity)/peak*100)
-                trades.append({"entry_time":born,"exit_time":t,"return":ret,"net_r":(d*(x-e)-0.0014*e)/r,"exit":"SL" if stop else "TP"})
+                trades.append({"entry_time":born+HOUR,"exit_bar":t,"side":"LONG" if d==1 else "SHORT","entry":e,"tp1":e+d*r,"tp2":tp,"sl":sl,"return":ret,"net_r":(d*(x-e)-0.0014*e)/r,"exit":"SL" if stop else "TP2","hit1":hit1 or not stop})
                 pos=None
+                hit1=False
                 continue
+            if (h>=e+r if d==1 else l<=e-r):
+                hit1=True
         if t<start_ms or i<50 or pos or ed is None:
             continue
         recent=b[i-5:i+1]
@@ -80,6 +84,7 @@ def replay(klines, start_ms, current_price=None, observed_high=None, observed_lo
             blocked_btc+=1
             continue
         pos=(d,c,sl,c+d*2*r,r,t)
+        hit1=False
     candidate=None
     if pos:
         d,e,sl,tp,r,born=pos
@@ -88,10 +93,11 @@ def replay(klines, start_ms, current_price=None, observed_high=None, observed_lo
         verified=all(x is not None and isfinite(x) for x in (current_price,observed_high,observed_low))
         if verified:
             verified=observed_low<=current_price<=observed_high
-        untouched=verified and (observed_low>sl and observed_high<tp if d==1 else observed_high<sl and observed_low>tp)
+        tp1=e+d*r
+        untouched=verified and not hit1 and (observed_low>sl and observed_high<tp1 if d==1 else observed_high<sl and observed_low>tp1)
         btc_ok=allowed(d,b[-1][0])
         fresh=bool(untouched and btc_ok and age<=3 and abs(current_price-e)<=.25*r)
-        candidate={"side":"LONG" if d==1 else "SHORT","entry":e,"tp":tp,"sl":sl,"entry_time":born,"age_bars":age,"fresh":fresh,"status":"FRESH" if fresh else "UNVERIFIED" if not verified else "TOUCHED" if not untouched else "BTC_BLOCKED" if not btc_ok else "STALE"}
+        candidate={"side":"LONG" if d==1 else "SHORT","entry":e,"tp":tp,"sl":sl,"entry_time":born+HOUR,"tp1":tp1,"hit1":hit1 or bool(verified and (observed_high>=tp1 if d==1 else observed_low<=tp1)),"current_price":current_price,"age_bars":age,"fresh":fresh,"status":"FRESH" if fresh else "UNVERIFIED" if not verified else "TOUCHED" if not untouched else "BTC_BLOCKED" if not btc_ok else "STALE"}
     return {"net_closed_pct":equity-100,"closed_drawdown_pct":drawdown,"trades":trades,"candidate":candidate,"blocked_btc":blocked_btc}
 
 if __name__=="__main__":
