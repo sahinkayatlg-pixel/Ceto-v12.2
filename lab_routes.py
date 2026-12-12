@@ -1,0 +1,167 @@
+import os,time,json,threading,uuid,math,base64,hmac,re
+from http.cookies import SimpleCookie
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor,as_completed
+from urllib.parse import urlparse
+from lab_engine import signal,radar,exit_reason,STEP
+from lab_market import universe,live,get,cooldown_status,cooldown_remaining,stream_status
+ROOT=Path(__file__).parent; DATA=Path(os.getenv('DATA_DIR','/data/signal-lab')); DATA.mkdir(parents=True,exist_ok=True)
+PUBLIC=True
+SCAN_INTERVAL=300_000
+L=threading.RLock(); state={'running':False,'done':0,'total':0,'errors':0,'error':'','signals':[],'radar':[],'finished':None,'mode':'pullback','ok':0,'groups':[],'results':[],'active_group':None}
+try: positions=json.loads((DATA/'positions.json').read_text())
+except FileNotFoundError: positions=[]
+def save():
+    p=DATA/'positions.tmp'; p.write_text(json.dumps(positions,ensure_ascii=False,allow_nan=False)); p.replace(DATA/'positions.json')
+def inspect(s,vol,mode,now,group):
+    frames=live(s,now,all_frames=True); out=[]; pumps=[]
+    liquid=vol>=1_000_000
+    for tf,x in frames.items():
+        if x.empty: raise RuntimeError(f'{tf} dk mum yok')
+        r=x.iloc[-1]; sig=signal(r,mode if tf==15 else 'both'); pump=radar(r) if tf==15 else None
+        if now-(int(r.end)+1)>tf*60_000+120_000: raise RuntimeError(f'{tf} dk veri güncel değil')
+        for p in (sig,pump):
+            if p: p.update(symbol=s,quote_volume=vol,asof=int(r.end)+1,tf=tf,group=group,liquid=liquid,experimental=tf!=15 or p is pump,expires=int(r.end)+1+min(tf*60_000,1_800_000))
+        if sig: out.append(sig)
+        if pump: pumps.append(pump)
+    return out,pumps,liquid
+def new_groups():
+    return [dict(id=i+1,total=0,done=0,ok=0,errors=0,signals=0,radar=0,low_volume=0,status='BEKLİYOR') for i in range(8)]
+def scan(mode):
+    try:
+        symbols,vol=universe()
+        if not symbols: raise RuntimeError('Borsa aktif sembol döndürmedi')
+        groups=[symbols[i::8] for i in range(8)]
+        with L:
+            state['total']=len(symbols)
+            for g,ss in zip(state['groups'],groups): g['total']=len(ss)
+        halt=False
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for gi,ss in enumerate(groups):
+                g=state['groups'][gi]
+                with L: g['status']='TARANIYOR'; state['active_group']=gi+1
+                for off in range(0,len(ss),1):
+                    jobs={pool.submit(inspect,s,vol.get(s,0),mode,int(time.time()*1000),gi+1):s for s in ss[off:off+1]}
+                    for f in as_completed(jobs):
+                        sym=jobs[f]
+                        try:
+                            sig,pump,liquid=f.result()
+                            with L:
+                                state['signals'].extend(sig); state['radar'].extend(pump)
+                                g['ok']+=1; g['signals']+=len(sig); g['radar']+=len(pump); g['low_volume']+=not liquid
+                                state['ok']+=1
+                                state['results'].append(dict(symbol=sym,group=gi+1,status='OK',signals=len(sig),radar=len(pump),liquid=liquid))
+                        except Exception as e:
+                            msg=str(e)[:240]
+                            with L:
+                                state['errors']+=1; g['errors']+=1; state['error']=msg
+                                state['results'].append(dict(symbol=sym,group=gi+1,status='HATA',error=msg))
+                            halt |= any(k in msg for k in ('418','429','bekleme süresi','HTTP 451','HTTP 403','Binance API bekleme','HTTP Error 451','HTTP Error 403'))
+                        finally:
+                            with L: state['done']+=1; g['done']+=1
+                    if halt: break
+                with L: g['status']='DURDU' if halt and g['done']<g['total'] else ('HATALI' if g['errors'] else 'TAMAM')
+                if halt: break
+    except Exception as e:
+        print('Signal Lab scan error:',str(e)[:240],flush=True)
+        with L: state['error']=str(e)[:240]
+    finally:
+        with L:
+            state['running']=False; state['active_group']=None; state['finished']=int(time.time()*1000)
+            for g in state['groups']:
+                if g['status']=='BEKLİYOR': g['status']='TARANMADI'
+            print(f"SIGNAL LAB scan {state['done']}/{state['total']} ok={state['ok']} errors={state['errors']}",flush=True)
+def track(p,prices):
+    now=int(time.time()*1000); q=1 if p['side']=='LONG' else -1; price=prices.get(p['symbol']); x=live(p['symbol'],now); r=x.iloc[-1]
+    if price is None: raise RuntimeError('Anlık fiyat yok')
+    p['last']=price; p['updated']=now; p['pnl_pct']=100*q*(price/p['entry']-1); p['error']=''
+    subsequent=x[x.index>=p['started']]; reason=None; trigger=None
+    for t,z in subsequent.iterrows():
+        sl=z.l<=p['stop'] if q==1 else z.h>=p['stop']; tp=z.h>=p['tp'] if q==1 else z.l<=p['tp']
+        if sl or tp: reason='SL TEMASI' if sl else 'TP TEMASI'; trigger=p['stop'] if sl else p['tp']; break
+        er=exit_reason(z,p,max(1,(int(t)+STEP-p['started'])//STEP))
+        if er: reason=er; trigger=float(z.c); break
+    if not reason:
+        if q*(price-p['stop'])<=0: reason='SL TEMASI'; trigger=price
+        elif q*(price-p['tp'])>=0: reason='TP TEMASI'; trigger=price
+        elif now-p['started']>=p['bars']*STEP: reason='ZAMAN DOLDU'; trigger=price
+    if reason: p.update(status='ÇIKIŞ UYARISI',reason=reason,trigger=trigger,alerted=now)
+def monitor():
+    while True:
+        with L: active=[dict(p) for p in positions if p['status']=='TAKİPTE']
+        if active and not cooldown_remaining():
+            try: prices={r['symbol']:float(r['price']) for r in get('/fapi/v1/ticker/price')}
+            except Exception as e: prices={}; err=str(e)
+            for p in active:
+                try:
+                    if not prices: raise RuntimeError(err)
+                    track(p,prices)
+                except Exception as e: p['error']=str(e)[:240]
+                with L:
+                    for i,old in enumerate(positions):
+                        if old['id']==p['id'] and old['status']=='TAKİPTE': positions[i]=p; save(); break
+        time.sleep(60)
+class LabRoutes:
+    def browser_id(self):
+        if not PUBLIC: return 'private'
+        if not hasattr(self,'_browser'):
+            try:
+                jar=SimpleCookie(self.headers.get('Cookie','')); token=jar['radar_session'].value
+                if not re.fullmatch(r'[a-f0-9]{32}',token): raise ValueError()
+                self._browser=token
+            except (KeyError,ValueError): self._browser=uuid.uuid4().hex; self._new_browser=True
+        return self._browser
+    def cookie_header(self):
+        if PUBLIC and getattr(self,'_new_browser',False):
+            self.send_header('Set-Cookie',f'radar_session={self._browser}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000')
+    def lab_send(self,obj,status=200):
+        b=json.dumps(obj,ensure_ascii=False,allow_nan=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
+    def lab_authorized(self):
+        if PUBLIC: self.browser_id(); return True
+        password=os.getenv('RADAR_PASSWORD','')
+        if not password:
+            if os.getenv('RENDER') or os.getenv('RAILWAY_ENVIRONMENT_ID'): self.lab_send({'error':'RADAR_PASSWORD yapılandırılmadı'},503); return False
+            return True
+        expected='Basic '+base64.b64encode(('radar:'+password).encode()).decode()
+        if hmac.compare_digest(self.headers.get('Authorization',''),expected): return True
+        self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="Signal Lab"'); self.send_header('Cache-Control','no-store'); self.end_headers(); return False
+    def lab_head(self):
+        self.send_response(200); self.send_header('Cache-Control','no-store'); self.end_headers()
+    def lab_get(self):
+        path=urlparse(self.path).path.removeprefix('/signal-lab')
+        if path=='/health': return self.lab_send({'ok':True,'market_blocked':bool(cooldown_remaining())})
+        if not self.lab_authorized(): return
+        if path in ('','/'):
+            b=(ROOT/'lab_index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
+        elif path=='/api/state':
+            with L:
+                v={**state,'feed':stream_status(),'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.lab_send(v)
+        else: self.lab_send({'error':'Bulunamadı'},404)
+    def lab_post(self):
+        if not self.lab_authorized(): return
+        try:
+            assert self.headers.get('Content-Type','').split(';')[0]=='application/json'; n=int(self.headers.get('Content-Length','0')); assert 0<=n<=16000; d=json.loads(self.rfile.read(n) or b'{}'); path=urlparse(self.path).path.removeprefix('/signal-lab')
+            with L:
+                if path=='/api/scan':
+                    if state['running']: return self.lab_send({'error':'Tarama zaten çalışıyor'},409)
+                    if cooldown_remaining(): return self.lab_send({'error':cooldown_status()},429)
+                    if PUBLIC and state['finished'] and int(time.time()*1000)-state['finished']<SCAN_INTERVAL: return self.lab_send({'error':'Kota koruması: yeni tarama için önceki tarama bitiminden itibaren 5 dakika bekleyin.'},429)
+                    mode=d.get('mode','pullback'); assert mode in ('both','breakout','pullback')
+                    state.update(running=True,done=0,total=0,ok=0,errors=0,error='',signals=[],radar=[],results=[],groups=new_groups(),active_group=None,finished=None,mode=mode); threading.Thread(target=scan,args=(mode,),daemon=True).start()
+                elif path=='/api/track':
+                    s=next((s for s in state['signals'] if s['symbol']==d.get('symbol') and s['signal_t']==d.get('signal_t') and s['tf']==d.get('tf')),None)
+                    if not s or int(time.time()*1000)>=s['expires'] or not s['liquid']: return self.lab_send({'error':'Sinyal süresi geçti veya likidite filtresini geçmedi; yeniden tara'},400)
+                    owner=self.browser_id()
+                    if PUBLIC and (sum(p['status']=='TAKİPTE' for p in positions)>=12 or sum(p.get('owner')==owner and p['status']=='TAKİPTE' for p in positions)>=3): return self.lab_send({'error':'Kota koruması: aktif takip sınırı doldu'},429)
+                    if any(p['symbol']==s['symbol'] and p['status']!='KAPALI' and (not PUBLIC or p.get('owner')==owner) for p in positions): return self.lab_send({'error':'Bu coin zaten takipte'},409)
+                    entry=float(d.get('entry',s['entry'])); q=1 if s['side']=='LONG' else -1; assert math.isfinite(entry) and entry>0 and q*(entry-s['stop'])>0 and q*(s['tp']-entry)>0 and abs(s['tp']-entry)>=1.2*abs(entry-s['stop'])
+                    bars=int(d.get('bars',s['bars'])); assert 1<=bars<=192
+                    positions.append({**s,'owner':owner,'entry':entry,'bars':bars,'id':uuid.uuid4().hex,'started':int(time.time()*1000),'status':'TAKİPTE','reason':'','last':entry,'pnl_pct':0,'error':'','updated':None}); save()
+                elif path=='/api/close':
+                    p=next(p for p in positions if p['id']==d['id'] and (not PUBLIC or p.get('owner')==self.browser_id())); p['status']='KAPALI'; p['closed']=int(time.time()*1000); save()
+                else: return self.lab_send({'error':'Bulunamadı'},404)
+            self.lab_send({'ok':True})
+        except Exception as e: self.lab_send({'error':str(e) or 'Geçersiz fiyat, risk/getiri veya süre'},400)
+def start_monitor():
+    threading.Thread(target=monitor,daemon=True).start()
