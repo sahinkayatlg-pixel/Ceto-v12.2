@@ -1,12 +1,29 @@
 """Experimental 1h baseline, isolated from production. No orders or exchange calls.
-Input: contiguous closed Binance 1h klines (>=3000 recommended), optional current
+Input: symbol, contiguous closed Binance 1h klines (>=3000), aligned closed BTC
+1h klines for altcoins, optional current
 price and observed high/low since the final closed candle. Ambiguous exit -> SL.
 """
 from math import isfinite
 
 HOUR = 3600000
 
-def replay(klines, start_ms, current_price=None, observed_high=None, observed_low=None):
+def btc_direction_allowed(side, momentum):
+    return momentum is not None and isfinite(momentum) and side*momentum >= 0
+
+def replay(klines, start_ms, current_price=None, observed_high=None, observed_low=None, *, symbol, btc_klines=None):
+    # BTC itself keeps the original entry model; altcoins require aligned BTC data.
+    is_btc = symbol.upper() in ("BTCUSDT", "BTCUSDT.P")
+    btc = {int(x[0]): float(x[4]) for x in (btc_klines or [])}
+    def btc_momentum(t):
+        if any(t-k*HOUR not in btc for k in range(13)):
+            return None
+        values = [btc[t-k*HOUR] for k in range(13)]
+        if not all(isfinite(x) and x>0 for x in values):
+            return None
+        return values[0]/values[12]-1
+    def allowed(side,t):
+        return is_btc or btc_direction_allowed(side,btc_momentum(t))
+    blocked_btc=0
     b = [(int(x[0]), *map(float, x[1:6])) for x in klines]
     if len(b)<3000 or any(y[0]-x[0]!=HOUR for x,y in zip(b,b[1:])):
         raise ValueError("Need >=3000 contiguous CLOSED hourly candles")
@@ -59,6 +76,9 @@ def replay(klines, start_ms, current_price=None, observed_high=None, observed_lo
         r=d*(c-sl)
         if not .7*atr<=r<=3*atr or 2*r/c<.004:
             continue
+        if not allowed(d,t):
+            blocked_btc+=1
+            continue
         pos=(d,c,sl,c+d*2*r,r,t)
     candidate=None
     if pos:
@@ -69,9 +89,10 @@ def replay(klines, start_ms, current_price=None, observed_high=None, observed_lo
         if verified:
             verified=observed_low<=current_price<=observed_high
         untouched=verified and (observed_low>sl and observed_high<tp if d==1 else observed_high<sl and observed_low>tp)
-        fresh=bool(untouched and age<=3 and abs(current_price-e)<=.25*r)
-        candidate={"side":"LONG" if d==1 else "SHORT","entry":e,"tp":tp,"sl":sl,"entry_time":born,"age_bars":age,"fresh":fresh,"status":"FRESH" if fresh else "UNVERIFIED" if not verified else "TOUCHED" if not untouched else "STALE"}
-    return {"net_closed_pct":equity-100,"closed_drawdown_pct":drawdown,"trades":trades,"candidate":candidate}
+        btc_ok=allowed(d,b[-1][0])
+        fresh=bool(untouched and btc_ok and age<=3 and abs(current_price-e)<=.25*r)
+        candidate={"side":"LONG" if d==1 else "SHORT","entry":e,"tp":tp,"sl":sl,"entry_time":born,"age_bars":age,"fresh":fresh,"status":"FRESH" if fresh else "UNVERIFIED" if not verified else "TOUCHED" if not untouched else "BTC_BLOCKED" if not btc_ok else "STALE"}
+    return {"net_closed_pct":equity-100,"closed_drawdown_pct":drawdown,"trades":trades,"candidate":candidate,"blocked_btc":blocked_btc}
 
 if __name__=="__main__":
     import json,sys
