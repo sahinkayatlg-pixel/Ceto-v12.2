@@ -110,12 +110,13 @@ def page(s):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         with LOCK: s=dict(STATE)
-        if self.path=="/health": content=b"OK"; mime="text/plain"
-        elif self.path=="/api/status":
+        route=urllib.parse.urlsplit(self.path).path
+        if route=="/health": content=b"OK"; mime="text/plain"
+        elif route=="/api/status":
             if s.get("status")!="READY" or time.time()-s.get("asof",0)>360:
                 s["active"]=[dict(p,fresh=False) for p in s.get("active",[])]
             content=json.dumps(s,allow_nan=False).encode();mime="application/json"
-        elif self.path=="/": content=page(s).encode();mime="text/html; charset=utf-8"
+        elif route=="/": content=page(s).encode();mime="text/html; charset=utf-8"
         else: self.send_error(404);return
         self.send_response(200);self.send_header("Content-Type",mime);self.send_header("Cache-Control","no-store");self.send_header("Content-Length",str(len(content)));self.end_headers();self.wfile.write(content)
 if __name__=="__main__":
