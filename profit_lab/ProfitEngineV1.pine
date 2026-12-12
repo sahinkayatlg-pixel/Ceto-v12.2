@@ -1,0 +1,59 @@
+//@version=6
+strategy("Ceto Profit Engine V1 - LAB", overlay=true, pyramiding=0, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=10, commission_type=strategy.commission.percent, commission_value=0.07, process_orders_on_close=true, margin_long=100, margin_short=100)
+if timeframe.in_seconds() != 3600
+    runtime.error("Use 1h chart for the tested baseline.")
+[fast4,slow4] = request.security(syminfo.tickerid,"240",[ta.ema(close,20)[1],ta.ema(close,50)[1]],lookahead=barmerge.lookahead_on)
+[dClose,dEma] = request.security(syminfo.tickerid,"D",[close[1],ta.ema(close,20)[1]],lookahead=barmerge.lookahead_on)
+ema20 = ta.ema(close,20)
+atr = ta.atr(14)
+volOk = volume >= ta.sma(volume,20)[1]
+lo = ta.lowest(low,6)
+hi = ta.highest(high,6)
+longStop = lo - 0.25*atr
+shortStop = hi + 0.25*atr
+longRisk = close-longStop
+shortRisk = shortStop-close
+validRisk(float r) => r >= 0.7*atr and r <= 3*atr and 2*r/close >= 0.004
+longSetup = fast4>slow4 and dClose>dEma and close>ema20 and lo<=ema20 and close>ta.highest(high,3)[1] and volOk and math.abs(close-ema20)<=2*atr and validRisk(longRisk)
+shortSetup = fast4<slow4 and dClose<dEma and close<ema20 and hi>=ema20 and close<ta.lowest(low,3)[1] and volOk and math.abs(close-ema20)<=2*atr and validRisk(shortRisk)
+var float entry = na
+var float sl = na
+var float tp = na
+var int side = 0
+var int born = na
+closedNow = ta.change(strategy.closedtrades)>0
+if closedNow
+    side := 0
+    entry := na
+    sl := na
+    tp := na
+    born := na
+canEnter = barstate.isconfirmed and strategy.position_size == 0 and side==0 and not closedNow
+newLong = canEnter and longSetup
+newShort = canEnter and shortSetup
+if newLong or newShort
+    side := newLong ? 1 : -1
+    entry := close
+    sl := newLong ? longStop : shortStop
+    tp := entry + side*2*math.abs(entry-sl)
+    born := bar_index
+    if newLong
+        strategy.entry("L",strategy.long)
+        strategy.exit("L-X","L",stop=sl,limit=tp)
+    else
+        strategy.entry("S",strategy.short)
+        strategy.exit("S-X","S",stop=sl,limit=tp)
+if side==1
+    strategy.exit("L-X","L",stop=sl,limit=tp)
+if side==-1
+    strategy.exit("S-X","S",stop=sl,limit=tp)
+fresh = side!=0 and not na(born) and bar_index-born<=3 and math.abs(close-entry)<=0.25*math.abs(entry-sl) and (side==1 ? close>sl and close<tp : close<sl and close>tp)
+plot(ema20,"EMA20",color=color.orange)
+plot(entry,"Entry",color=color.blue,style=plot.style_linebr)
+plot(sl,"SL",color=color.red,style=plot.style_linebr)
+plot(tp,"TP",color=color.green,style=plot.style_linebr)
+plotshape(newLong,"LONG",shape.labelup,location.belowbar,color=color.green,text="LONG",textcolor=color.white)
+plotshape(newShort,"SHORT",shape.labeldown,location.abovebar,color=color.red,text="SHORT",textcolor=color.white)
+plot(fresh ? side : 0,"Fresh untouched signal (+1/-1)",display=display.data_window)
+if newLong or newShort
+    alert(syminfo.ticker+" "+(newLong?"LONG":"SHORT")+" E="+str.tostring(entry,format.mintick)+" TP="+str.tostring(tp,format.mintick)+" SL="+str.tostring(sl,format.mintick),alert.freq_once_per_bar_close)
