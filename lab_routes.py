@@ -322,10 +322,49 @@ class LabRoutes:
                 else: return self.lab_send({'error':'Bulunamadı'},404)
             self.lab_send({'ok':True})
         except Exception as e: self.lab_send({'error':str(e) or 'Geçersiz fiyat, risk/getiri veya süre'},400)
+def verify_live_once():
+    # Requested acceptance test, exactly once on the persistent volume.
+    import urllib.request
+    marker=DATA/'acceptance-20261212-fixed-signals.json'
+    try:
+        with marker.open('x') as f:json.dump({'status':'STARTING'},f)
+    except FileExistsError:return
+    def result(obj):
+        tmp=marker.with_suffix('.tmp');tmp.write_text(json.dumps(obj,ensure_ascii=False));tmp.replace(marker)
+        print('SIGNAL LAB ACCEPTANCE '+json.dumps(obj,ensure_ascii=False),flush=True)
+    base='http://127.0.0.1:'+os.getenv('PORT','10000')+'/signal-lab'
+    def load(path,data=None):
+        req=urllib.request.Request(base+path,data=json.dumps(data).encode() if data is not None else None,headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(req,timeout=20) as r:return r.status,r.read()
+    try:
+        for i in range(12):
+            try:
+                code,page=load('')
+                if code==200 and b'btcprice' in page and b'signals15' in page:break
+            except Exception:time.sleep(5)
+        else:raise RuntimeError('Local HTTP dashboard unavailable')
+        code,body=load('/api/state')
+        before=json.loads(body)
+        if not before['running']:
+            code,body=load('/api/scan',{'mode':'pullback'})
+            if code!=200 or not json.loads(body).get('ok'):raise RuntimeError('Scan request rejected')
+        print('SIGNAL LAB ACCEPTANCE START: dashboard and state HTTP 200',flush=True)
+        last=-1
+        while True:
+            time.sleep(30)
+            code,body=load('/api/state');s=json.loads(body)
+            if s['done']//50!=last:
+                last=s['done']//50
+                print(f"SIGNAL LAB ACCEPTANCE progress {s['done']}/{s['total']} ok={s['ok']} errors={s['errors']}",flush=True)
+            if not s['running']:
+                result(dict(status='PASS' if s['total']>0 and s['done']==s['total'] and s['ok']==s['total'] and s['errors']==0 else 'FAIL',total=s['total'],attempted=s['done'],successful=s['ok'],errors=s['errors'],error=s.get('error',''),signals=len(s['signals']),radar=len(s['radar']),btc_price=s.get('btc',{}).get('price'),btc_directions=s.get('btc',{}).get('directions'),finished=s.get('finished')))
+                return
+    except Exception as e:result(dict(status='FAIL',error=str(e)[:240]))
 def start_monitor():
     threading.Thread(target=monitor,daemon=True).start()
     threading.Thread(target=radar_monitor,daemon=True).start()
     threading.Thread(target=fixed_monitor,daemon=True).start()
+    threading.Thread(target=verify_live_once,daemon=True).start()
 
 def radar_selftest():
     global radar_book,DATA
