@@ -4,6 +4,14 @@ if timeframe.in_seconds() != 3600
     runtime.error("Use 1h chart for the tested baseline.")
 [fast4,slow4] = request.security(syminfo.tickerid,"240",[ta.ema(close,20)[1],ta.ema(close,50)[1]],lookahead=barmerge.lookahead_on)
 [dClose,dEma] = request.security(syminfo.tickerid,"D",[close[1],ta.ema(close,20)[1]],lookahead=barmerge.lookahead_on)
+// Symmetric BTC momentum gate, using only the closing hourly bar.
+btcTicker = input.symbol("BINANCE:BTCUSDT.P","BTC reference")
+[btcClose, btcClose12, btcTime] = request.security(btcTicker,"60",[close,close[12],time],gaps=barmerge.gaps_on,lookahead=barmerge.lookahead_off)
+btcValid = not na(btcClose) and not na(btcClose12) and btcClose12>0 and btcTime==time
+btcReturn = btcValid ? btcClose/btcClose12-1 : na
+isBTC = syminfo.basecurrency=="BTC"
+allowLong = isBTC or (btcValid and btcReturn>=0)
+allowShort = isBTC or (btcValid and btcReturn<=0)
 ema20 = ta.ema(close,20)
 atr = ta.atr(14)
 volOk = volume >= ta.sma(volume,20)[1]
@@ -29,8 +37,8 @@ if closedNow
     tp := na
     born := na
 canEnter = barstate.isconfirmed and strategy.position_size == 0 and side==0 and not closedNow
-newLong = canEnter and longSetup
-newShort = canEnter and shortSetup
+newLong = canEnter and longSetup and allowLong
+newShort = canEnter and shortSetup and allowShort
 if newLong or newShort
     side := newLong ? 1 : -1
     entry := close
@@ -47,7 +55,7 @@ if side==1
     strategy.exit("L-X","L",stop=sl,limit=tp)
 if side==-1
     strategy.exit("S-X","S",stop=sl,limit=tp)
-fresh = side!=0 and not na(born) and bar_index-born<=3 and math.abs(close-entry)<=0.25*math.abs(entry-sl) and (side==1 ? close>sl and close<tp : close<sl and close>tp)
+fresh = side!=0 and (side==1 ? allowLong : allowShort) and not na(born) and bar_index-born<=3 and math.abs(close-entry)<=0.25*math.abs(entry-sl) and (side==1 ? close>sl and close<tp : close<sl and close>tp)
 plot(ema20,"EMA20",color=color.orange)
 plot(entry,"Entry",color=color.blue,style=plot.style_linebr)
 plot(sl,"SL",color=color.red,style=plot.style_linebr)
