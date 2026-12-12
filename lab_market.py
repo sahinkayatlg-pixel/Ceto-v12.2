@@ -47,3 +47,25 @@ def radar_row(symbol,now):
     if len(d)<125 or int(d.end.iloc[-1])!=cut-1 or (d.index.to_series().diff().dropna()!=STEP).any():
         raise RuntimeError('15 dk radar verisi eksik')
     return aligned(features(d),aggregate(d,2),'m30_').iloc[-1]
+
+def closed_since(symbol,start,now,limit=499):
+    cut=now//STEP*STEP
+    if start>=cut:return [],cut
+    end=min(cut,start+limit*STEP)
+    rows=get('/fapi/v1/klines',symbol=symbol,interval='15m',startTime=start,endTime=end-1,limit=(end-start)//STEP)
+    rows=sorted((r for r in rows if start<=int(r[0])<end and int(r[6])<cut),key=lambda r:int(r[0]))
+    if len(rows)!=(end-start)//STEP or any(int(r[0])!=start+i*STEP or int(r[6])!=start+(i+1)*STEP-1 for i,r in enumerate(rows)):
+        raise RuntimeError('TP/SL kontrolü için kapanmış mum dizisi eksik')
+    return rows,cut
+
+def btc_direction(now):
+    out={}
+    for tf,ms in [('4h',16*STEP),('1d',96*STEP)]:
+        cut=now//ms*ms
+        d=frame(get('/fapi/v1/klines',symbol='BTCUSDT',interval=tf,limit=180,endTime=cut-1),cut)
+        if len(d)<65 or int(d.end.iloc[-1])!=cut-1 or (d.index.to_series().diff().dropna()!=ms).any():
+            raise RuntimeError('BTC '+tf+' verisi eksik')
+        z=features(d).iloc[-1]
+        label='YÜKSELİŞ' if z.c>z.e>z.s else 'DÜŞÜŞ' if z.c<z.e<z.s else 'YATAY / KARMA'
+        out[tf]=dict(direction=label,asof=cut)
+    return out
