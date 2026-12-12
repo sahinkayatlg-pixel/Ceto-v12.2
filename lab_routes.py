@@ -4,16 +4,76 @@ from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from urllib.parse import urlparse
-from lab_engine import signal,radar,exit_reason,STEP
-from lab_market import universe,live,get,cooldown_status,cooldown_remaining,stream_status
+from lab_engine import signal,radar,radar_reason,exit_reason,STEP
+from lab_market import universe,live,get,cooldown_status,cooldown_remaining,stream_status,radar_row
 ROOT=Path(__file__).parent; DATA=Path(os.getenv('DATA_DIR','/data/signal-lab')); DATA.mkdir(parents=True,exist_ok=True)
 PUBLIC=True
 SCAN_INTERVAL=300_000
 L=threading.RLock(); state={'running':False,'done':0,'total':0,'errors':0,'error':'','signals':[],'radar':[],'finished':None,'mode':'pullback','ok':0,'groups':[],'results':[],'active_group':None}
 try: positions=json.loads((DATA/'positions.json').read_text())
 except FileNotFoundError: positions=[]
+try: radar_book=json.loads((DATA/'radar.json').read_text())
+except (OSError,ValueError): radar_book={}
+if not isinstance(radar_book,dict): radar_book={}
+RADAR_RECHECK=60
+RADAR_BATCH=12
+radar_retry={}
 def save():
     p=DATA/'positions.tmp'; p.write_text(json.dumps(positions,ensure_ascii=False,allow_nan=False)); p.replace(DATA/'positions.json')
+def save_radar():
+    p=DATA/'radar.tmp'; p.write_text(json.dumps(radar_book,ensure_ascii=False,allow_nan=False)); p.replace(DATA/'radar.json')
+def apply_radar(symbol,row,candidate,volume,group):
+    stamp=int(row.end)+1
+    with L:
+        old=radar_book.get(symbol)
+        if old and stamp<=old['asof']:return
+        if not candidate and not old:return
+        if old and old['status']=='İPTAL' and not candidate:return
+        if candidate:
+            status='KIRILIM TEYİDİ' if candidate['kind']=='KIRILIM' else 'AKTİF ADAY'
+            if volume<1_000_000: status='İPTAL'
+            reason='24 saatlik hacim 1M USDT altında' if status=='İPTAL' else ('Kapanmış mumda hacimli kırılım teyidi' if candidate['kind']=='KIRILIM' else 'Hazırlık koşulları devam ediyor')
+            score=int(candidate['score'])
+            record=dict(candidate,symbol=symbol,group=group,quote_volume=volume,liquid=volume>=1_000_000,asof=stamp,status=status,reason=reason,score=score,previous_score=old['score'] if old else None,first_seen=old['first_seen'] if old and old['status']!='İPTAL' else stamp,checked=int(time.time()*1000),error='')
+        else:
+            reason=radar_reason(row,old['kind'])
+            if reason is None:raise RuntimeError('Radar göstergeleri eksik')
+            record=dict(old,status='İPTAL',reason=reason,previous_score=old['score'],score=None,asof=stamp,checked=int(time.time()*1000),error='')
+        radar_book[symbol]=record
+        save_radar()
+def radar_snapshot():
+    now=int(time.time()*1000)
+    out=[]
+    for old in radar_book.values():
+        r=dict(old)
+        if r['status']!='İPTAL' and (now>=r['asof']+STEP or r.get('error')):
+            r['status']='TAKİPTE'
+            r['reason']=r.get('error') or 'Yeni kapanmış 15 dk mumunun teyidi bekleniyor'
+        out.append(r)
+    return sorted(out,key=lambda x:(x['status']=='İPTAL',-(x.get('score') or 0),-x['asof']))
+def radar_monitor():
+    while True:
+        try:
+            now=int(time.time()*1000)
+            with L:
+                due=sorted((dict(x) for x in radar_book.values() if x['status']!='İPTAL' and now>=x['asof']+STEP and now>=radar_retry.get(x['symbol'],0)),key=lambda x:x['asof'])[:RADAR_BATCH]
+            if due and not cooldown_remaining():
+                for old in due:
+                    if cooldown_remaining():break
+                    s=old['symbol']
+                    try:
+                        row=radar_row(s,int(time.time()*1000))
+                        apply_radar(s,row,radar(row),old['quote_volume'],old['group'])
+                        with L:radar_retry.pop(s,None)
+                    except Exception as e:
+                        msg=str(e)[:180]
+                        with L:
+                            if s in radar_book and radar_book[s]['asof']==old['asof']:
+                                radar_book[s]['error']='Veri teyidi bekleniyor: '+msg
+                            radar_retry[s]=int(time.time()*1000)+300000
+                        if any(x in msg for x in ('418','429','451','403','bekleme')):break
+        except Exception as e:print('Radar monitor:',str(e)[:180],flush=True)
+        time.sleep(RADAR_RECHECK)
 def inspect(s,vol,mode,now,group):
     frames=live(s,now,all_frames=True); out=[]; pumps=[]
     liquid=vol>=1_000_000
@@ -25,6 +85,7 @@ def inspect(s,vol,mode,now,group):
             if p: p.update(symbol=s,quote_volume=vol,asof=int(r.end)+1,tf=tf,group=group,liquid=liquid,experimental=tf!=15 or p is pump,expires=int(r.end)+1+min(tf*60_000,1_800_000))
         if sig: out.append(sig)
         if pump: pumps.append(pump)
+    apply_radar(s,frames[15].iloc[-1],pumps[0] if pumps else None,vol,group)
     return out,pumps,liquid
 def new_groups():
     return [dict(id=i+1,total=0,done=0,ok=0,errors=0,signals=0,radar=0,low_volume=0,status='BEKLİYOR') for i in range(8)]
@@ -136,7 +197,7 @@ class LabRoutes:
             b=(ROOT/'lab_index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.cookie_header(); self.end_headers(); self.wfile.write(b)
         elif path=='/api/state':
             with L:
-                v={**state,'feed':stream_status(),'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':sorted(state['radar'],key=lambda s:-s['score']),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.lab_send(v)
+                v={**state,'feed':stream_status(),'cooldown_remaining':cooldown_remaining(),'error':cooldown_status() or state['error'],'signals':sorted(state['signals'],key=lambda s:-s['score']),'radar':radar_snapshot(),'positions':[{k:v for k,v in p.items() if k!='owner'} for p in positions if not PUBLIC or p.get('owner')==self.browser_id()],'server_time':int(time.time()*1000)}; self.lab_send(v)
         else: self.lab_send({'error':'Bulunamadı'},404)
     def lab_post(self):
         if not self.lab_authorized(): return
@@ -165,3 +226,4 @@ class LabRoutes:
         except Exception as e: self.lab_send({'error':str(e) or 'Geçersiz fiyat, risk/getiri veya süre'},400)
 def start_monitor():
     threading.Thread(target=monitor,daemon=True).start()
+    threading.Thread(target=radar_monitor,daemon=True).start()
