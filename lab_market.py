@@ -2,7 +2,7 @@
 import time
 from urllib.parse import urlencode
 import shared_market as market
-from lab_engine import frame,prepare,STEP
+from lab_engine import frame,prepare,STEP,features,aggregate,aligned
 
 def get(path,**params):
     if path=='/fapi/v1/ticker/price':
@@ -39,3 +39,11 @@ def live(symbol,now=None,all_frames=False):
             raise RuntimeError(f'{tf}: eksik veya güncel olmayan kapanmış mum')
         data.append(d)
     return {tf:prepare(*data,trigger=tf) for tf in (15,30,60)} if all_frames else prepare(*data)
+
+def radar_row(symbol,now):
+    """Same 15m feature and 30m alignment as full scan; no 4h/day calls."""
+    cut=now//STEP*STEP
+    d=frame(get('/fapi/v1/klines',symbol=symbol,interval='15m',limit=499,endTime=cut-1),cut)
+    if len(d)<125 or int(d.end.iloc[-1])!=cut-1 or (d.index.to_series().diff().dropna()!=STEP).any():
+        raise RuntimeError('15 dk radar verisi eksik')
+    return aligned(features(d),aggregate(d,2),'m30_').iloc[-1]
