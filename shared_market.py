@@ -23,7 +23,7 @@ DISK=None
 DISK_LOCK=threading.RLock()
 MAX_KEYS=96  # SQLite is the full cache; RAM holds only a small hot set.
 MAX_BARS_PER_KEY=260
-STEP={"5m":300000,"15m":900000,"1h":3600000}
+STEP={"5m":300000,"15m":900000,"1h":3600000,"4h":14400000,"1d":86400000}
 
 def remaining():
     return max(0,int(BASE.COOLDOWN-time.time()+.999))
@@ -86,7 +86,8 @@ def disk_init():
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE IF NOT EXISTS candles(s TEXT,i TEXT,t INTEGER,row TEXT,PRIMARY KEY(s,i,t))")
         db.execute("CREATE TABLE IF NOT EXISTS metadata(path TEXT PRIMARY KEY,saved REAL,value TEXT)")
-        db.execute("DELETE FROM candles WHERE t<?",(int(time.time()*1000)-30*86400000,))
+        db.execute("DELETE FROM candles WHERE i NOT IN (\'4h\',\'1d\') AND t<?",(int(time.time()*1000)-30*86400000,))
+        db.execute("DELETE FROM candles WHERE i IN (\'4h\',\'1d\') AND t<?",(int(time.time()*1000)-240*86400000,))
 
 def disk_read(key,start,cutoff):
     if DISK is None:return {}
@@ -123,7 +124,7 @@ def cached_bars(path,q):
     if start%step or cutoff%step or start>=cutoff or limit>1500:return network(path)
     key=(symbol,interval)
     with BAR_LOCK:
-        if len(WANTED)<900:WANTED.add(key)
+        if interval in ("5m","15m","1h") and len(WANTED)<900:WANTED.add(key)
         old=dict(BARS.get(key,{}))
     expected=list(range(start,cutoff,step))
     if any(t not in old for t in expected):
