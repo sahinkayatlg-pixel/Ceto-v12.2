@@ -96,17 +96,44 @@ def page(s):
     status=s["status"]
     stale=status!="READY" or time.time()-s.get("asof",0)>360
     def e(x): return html.escape(str(x))
-    def row(cells): return "<tr>"+"".join("<td>"+e(x)+"</td>" for x in cells)+"</tr>"
-    def table(headers,rows): return "<table><thead><tr>"+"".join("<th>"+e(x)+"</th>" for x in headers)+"</tr></thead><tbody>"+("".join(rows) or '<tr><td colspan="9">Henüz kayıt yok</td></tr>')+"</tbody></table>"
-    fresh=[];tracking=[]
-    for p in s.get("active",[]):
-        a=row([p["symbol"],p["side"],num(p["entry"]),num(p["current_price"]),num(p["tp1"]),num(p["tp"]),num(p["sl"]),p["status"],stamp(p["entry_time"]/1000)])
-        tracking.append(a)
-        if p["fresh"] and not stale: fresh.append(a)
-    trades=[row([p["symbol"],p["side"],stamp(p["entry_time"]/1000),num(p["entry"]),num(p["tp1"]),num(p["tp2"]),num(p["sl"]),p["exit"],format(10*p["net_r"],".2f")]) for p in reversed(s.get("trades",[]))]
-    hd=["Coin","Yön","Giriş","Fiyat","TP1","TP2","SL","Durum","Saat"]
-    msg="Veri doğrulandı" if not stale else "Veri hazır değil / gecikmiş; yeni fırsatlar gizli."
-    return f"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>Çeto Profit Pilot</title><style>body{{background:#111827;color:#e5e7eb;font:15px system-ui;margin:20px}}h1{{font-size:25px}}h2{{font-size:18px;margin-top:28px}}.box{{background:#1f2937;border-radius:12px;padding:16px;margin:12px 0}}.scroll{{overflow:auto}}table{{border-collapse:collapse;width:100%;white-space:nowrap}}td,th{{padding:10px;text-align:left;border-bottom:1px solid #374151}}small{{color:#a5b4c8}}</style><h1>Çeto Profit Pilot · 2R</h1><div class="box"><b>SADECE SANAL TEST — emir göndermez</b><p>{e(status)} · {e(msg)}</p><small>{e(s.get("error","")) if stale else stamp(s["asof"])}</small><p>BTC {num(s["btc_price"]) if "btc_price" in s else "—"} · 12s değişim {format(100*s["btc_return12"],"+.2f") if "btc_return12" in s else "—"}%</p><p>Tarama {s.get("scanned",0)}/5 · BTC referans, ETH/SOL/BNB/XRP işlem adayı</p><p>Sanal bakiye <b>{s.get("paper_balance",1000):.2f} $</b> · Net {s.get("paper_pnl",0):+.2f} $</p><p>Kapanan {s.get("closed",0)} · TP1 {s.get("tp1",0)} · TP2 {s.get("tp2",0)} · SL {s.get("sl",0)}</p><small>1H kapanış, 4H/1D yön, 12s BTC filtresi, 10$ sabit risk; %0,14 maliyet varsayımı. Funding/teminat hariç. TP1 gözlem, çıkış TP2 veya SL.</small></div><h2>Henüz TP1/TP2/SL görmemiş giriş fırsatları</h2><div class="box scroll">{table(hd,fresh)}</div><h2>Takip edilen sanal pozisyonlar (eski sinyaller dahil)</h2><div class="box scroll">{table(hd,tracking)}</div><h2>Kapanmış sanal işlemler</h2><div class="box scroll">{table(["Coin","Yön","Saat","Giriş","TP1","TP2","SL","Sonuç","Net $"],trades)}</div><small>İlk açılıştan itibaren mum kapanışlarına göre simülasyon. Kesinti sonrası veri tamamlanır; gerçek gerçekleşme veya anlık işlem garantisi değildir.</small></html>"""
+    def tile(k,v,sub="",cls="",wide=False):
+        return '<div class="tile'+(' wide' if wide else '')+'"><small>'+e(k)+'</small><b class="'+cls+'">'+e(v)+'</b><small>'+e(sub)+'</small></div>'
+    def card(p,closed=False):
+        side=p["side"]
+        kind="up" if side=="LONG" else "down"
+        labels={"FRESH":"Giriş fırsatı","UNVERIFIED":"Doğrulanmadı","TOUCHED":"Seviye görüldü","BTC_BLOCKED":"BTC filtresi","STALE":"Giriş uzak / eski"}
+        if closed:
+            status_text=p["exit"]+(" · TP1 görüldü" if p.get("hit1") else "")
+            fields=[("Giriş",num(p["entry"])),("SL",num(p["sl"])),("TP1",num(p["tp1"])),("TP2",num(p["tp2"]))]
+            net=10*p["net_r"]
+            bottom='<p class="'+("up" if net>=0 else "down")+'"><b>'+e(format(net,"+.2f"))+' $</b></p>'
+        else:
+            status_text=labels.get(p["status"],p["status"])
+            fields=[("Giriş",num(p["entry"])),("Güncel fiyat",num(p["current_price"]) if not stale else "Veri eski"),("SL",num(p["sl"])),("TP1",num(p["tp1"])),("TP2",num(p["tp"])),("Motor","2R")]
+            bottom='<small>'+e("TP1 görüldü" if p.get("hit1") else "TP1 henüz görülmedi")+'</small>'
+        cells=''.join('<div><small>'+e(k)+'</small><b>'+e(v)+'</b></div>' for k,v in fields)
+        return '<article class="trade"><div class="head"><b class="'+kind+'">'+e(p["symbol"]+" · "+side)+'</b><b>2R</b></div><p>'+e(status_text)+'</p><div class="grid">'+cells+'</div><p><small>'+e(stamp(p["entry_time"]/1000))+'</small></p>'+bottom+'</article>'
+    active=s.get("active",[])
+    fresh=[p for p in active if p.get("fresh") and not stale]
+    other=[p for p in active if p not in fresh]
+    trades=list(reversed(s.get("trades",[])))
+    def cards(rows,closed=False):
+        return ''.join(card(p,closed) for p in rows) or '<p class="muted">Henüz kayıt yok.</p>'
+    mom=s.get("btc_return12")
+    kind="neutral" if mom is None or mom==0 else "up" if mom>0 else "down"
+    name="Veri bekleniyor…" if stale or mom is None else "▲ BTC pozitif" if mom>0 else "▼ BTC negatif" if mom<0 else "◆ BTC nötr"
+    if stale: kind="stale"
+    n=s.get("closed",0); wins=s.get("tp2",0); pnl=s.get("paper_pnl",0)
+    pct=100*pnl/1000
+    tiles=tile("BTC / USDT · Binance Futures",num(s["btc_price"]) if "btc_price" in s else "—","12 saat: "+(format(100*mom,"+.2f")+"%" if mom is not None else "—"),wide=True)
+    tiles+=tile("TP2 başarı oranı",format(100*wins/n,".1f")+"%" if n else "—",str(n)+" kapanan sanal işlem")
+    tiles+=tile("Net portföy getirisi",format(pct,"+.2f")+"%",format(pnl,"+.2f")+" USDT","up" if pnl>0 else "down" if pnl<0 else "")
+    tiles+=tile("Sanal bakiye",format(s.get("paper_balance",1000),".2f")+" $","1.000 $ başlangıç · 10 $ sabit risk",wide=True)
+    tiles+=tile("TP1 / TP2",str(s.get("tp1",0))+" / "+str(wins),"TP1 gözlem · TP2 tam çıkış")
+    tiles+=tile("SL",str(s.get("sl",0)),"Kapanan stop işlemleri")
+    note="Veri doğrulandı" if not stale else "Veri hazır değil / gecikmiş; yeni fırsatlar gizli."
+    last=stamp(s["asof"]) if s.get("asof") else "—"
+    return f"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>Çeto Profit Pilot · V16.5 arayüzü</title><style>body{{font:16px system-ui;background:#101722;color:#e5edf7;margin:16px}}main{{max-width:860px;margin:auto}}h1{{color:#73e2ba;font-size:24px}}h2{{font-size:19px}}section{{background:#1c2839;border-radius:12px;padding:14px;margin:12px 0}}button{{background:#73e2ba;color:#10231e;font:bold 18px system-ui;width:100%;padding:14px;border:0;border-radius:10px;cursor:pointer}}small,.muted{{color:#abb8cd}}a{{color:#73e2ba}}.dashboard{{background:#172434;border:1px solid #32465b}}.hero{{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}}.hero.up{{background:#133b31;border-color:#73e2ba}}.hero.down{{background:#40252e;border-color:#ff8989}}.hero.stale{{border-color:#95a5ba}}.hero b{{display:block;font-size:25px;line-height:1.15;margin:5px 0}}.up{{color:#73e2ba}}.down{{color:#ff8989}}.grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}}.tile,.trade{{background:#101722;border-radius:9px;padding:12px;min-width:0}}.tile b{{font-size:23px;display:block;margin:4px 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}}.wide{{grid-column:1/-1}}.trade{{margin:9px 0}}.head{{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}}.trade .grid b{{display:block;overflow-wrap:anywhere;margin:3px 0}}.foot{{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px;font-size:13px}}details summary{{cursor:pointer;font-weight:bold;font-size:19px}}@media(max-width:370px){{.tile b{{font-size:19px}}}}</style><main><h1>🛡 Çeto Profit Pilot · 2R</h1><small>SANAL İŞLEM • V16.5 arayüzü • Emir göndermez</small><section class="dashboard"><div class="hero {kind}"><small>BTC YÖN FİLTRESİ · 12 SAAT</small><b>{e(name)}</b><small>Altcoin girişlerinde BTC yön teyidi</small></div><div class="grid">{tiles}</div><div class="foot"><span>{e(last)}</span><a href="#history">Detaylı performans →</a></div></section><section><button onclick="location.reload()">Veriyi Yenile</button><p>Tarama durumu: {e(note)}</p><small>Otomatik tarama · yaklaşık 3 dk · {s.get("scanned",0)}/5 · BTC referans</small><p><small>{e(s.get("error","")) if stale else ""}</small></p></section><section><h2>🔒 Sabit aktif giriş fırsatları</h2><small>TP1/TP2/SL görmemiş ve girişe yakın doğrulanmış adaylar.</small>{cards(fresh)}</section><section><h2>Takip edilen diğer sanal işlemler</h2><small>Giriş, TP ve SL seviyeleri sabit. Bu bölüm yeni giriş önerisi değildir.</small>{cards(other)}</section><section id="history"><details open><summary>Son kapanan sanal işlemler ({n})</summary>{cards(trades[:30],True)}</details><small>Tüm kayıtlar korunur. Ekranda son 30 işlem. <a href="/api/status">Tüm veriler</a></small></section><small>1H kapanış · 4H/1D yön · 12 saat BTC filtresi · %0,14 maliyet varsayımı; funding/teminat hariç. TP1 gözlem; TP2 veya SL tam çıkış. Mum kapanışlarıyla simülasyon, gerçek gerçekleşme garantisi değildir.</small></main></html>"""
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         with LOCK: s=dict(STATE)
