@@ -15,3 +15,16 @@ class PilotTests(unittest.TestCase):
     def test_gap(self):
         with self.assertRaises(ValueError):
             replay([],0,symbol="ETHUSDT")
+
+    def test_dashboard(self):
+        import time
+        from paper_pilot import page
+        self.assertIn("V16.5",page({"status":"BOOTING"}))
+        p={"symbol":"ETHUSDT","side":"LONG","entry":100,"current_price":101,"tp1":105,"tp":110,"sl":95,"status":"FRESH","fresh":True,"hit1":False,"entry_time":0}
+        t={"symbol":"SOLUSDT","side":"SHORT","entry":100,"tp1":95,"tp2":90,"sl":105,"exit":"SL","net_r":-1.1,"hit1":False,"entry_time":0}
+        s={"status":"READY","asof":time.time(),"active":[p],"trades":[t],"closed":1,"tp2":0,"sl":1,"paper_pnl":-11,"paper_balance":989,"btc_price":40000,"btc_return12":.01}
+        output=page(s)
+        for item in ("ETHUSDT", "SOLUSDT", "989.00", "BTC pozitif", "Veriyi Yenile"):
+            self.assertIn(item,output)
+        s["status"]="BLOCKED"
+        self.assertIn("Veri eski",page(s))
