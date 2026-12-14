@@ -71,7 +71,7 @@ def cycle():
     btc=market["BTCUSDT"][0]
     btc_mom=float(btc[-1][4])/float(btc[-13][4])-1
     regimes=regime_engine.btc_map(btc)
-    market=regimes[int(btc[-1][0])]
+    regime_now=regimes[int(btc[-1][0])]
     new_start=load("regime_start.json",None)
     if new_start is None:
         new_start={"start_ms":hour,"created":time.time()}
@@ -92,10 +92,10 @@ def cycle():
     snap={"status":"READY","mode":"PAPER_ONLY","asof":time.time(),"start":start,"btc_price":float(market["BTCUSDT"][1][4]),"btc_return12":btc_mom,"scanned":5,"traded_universe":4,"rows":result,"active":active,"trades":trades,"closed":len(trades),"tp2":sum(t["exit"]=="TP2" for t in trades),"sl":sum(t["exit"]=="SL" for t in trades),"tp1":sum(t["hit1"] for t in trades)+sum(t["hit1"] for t in active),"paper_pnl":pnl,"paper_balance":1000+pnl}
     old_trades=[dict(t,symbol=r["symbol"]) for r in legacy for t in r["trades"]]
     old_pnl=sum(10*t["net_r"] for t in old_trades)
-    snap.update(start=new_start,regime=market[0],btc_return48=market[2],legacy={"start":start,"closed":len(old_trades),"paper_pnl":old_pnl,"trades":old_trades,"active":[dict(r["candidate"],symbol=r["symbol"]) for r in legacy if r["candidate"]]})
+    snap.update(start=new_start,regime=regime_now[0],btc_return48=regime_now[2],legacy={"start":start,"closed":len(old_trades),"paper_pnl":old_pnl,"trades":old_trades,"active":[dict(r["candidate"],symbol=r["symbol"]) for r in legacy if r["candidate"]]})
     save("regime_snapshot.json",snap)
     with LOCK: STATE.clear(); STATE.update(snap)
-    print("REGIME PILOT SCAN OK 5/5 regime="+market[0]+" legacy_closed="+str(len(old_trades))+" closed="+str(len(trades))+" fresh="+str(sum(t["fresh"] for t in active))+" pnl="+str(round(pnl,2)),flush=True)
+    print("REGIME PILOT SCAN OK 5/5 regime="+regime_now[0]+" legacy_closed="+str(len(old_trades))+" closed="+str(len(trades))+" fresh="+str(sum(t["fresh"] for t in active))+" pnl="+str(round(pnl,2)),flush=True)
 def worker():
     global LAST_SCAN
     while True:
