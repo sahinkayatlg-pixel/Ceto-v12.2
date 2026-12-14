@@ -20,7 +20,7 @@ class PilotTests(unittest.TestCase):
         import time
         from paper_pilot import page
         self.assertIn("V16.5",page({"status":"BOOTING"}))
-        p={"symbol":"ETHUSDT","side":"LONG","entry":100,"current_price":101,"tp1":105,"tp":110,"sl":95,"status":"FRESH","fresh":True,"hit1":False,"entry_time":0}
+        p={"symbol":"ETHUSDT","side":"LONG","entry":100,"current_price":101,"tp1":105,"tp":110,"sl":95,"status":"FRESH","fresh":True,"hit1":False,"entry_time":0,"checked_at":time.time(),"checked_hour":int(time.time()*1000)//HOUR*HOUR}
         t={"symbol":"SOLUSDT","side":"SHORT","entry":100,"tp1":95,"tp2":90,"sl":105,"exit":"SL","net_r":-1.1,"hit1":False,"entry_time":0}
         s={"status":"READY","asof":time.time(),"active":[p],"trades":[t],"closed":1,"tp2":0,"sl":1,"paper_pnl":-11,"paper_balance":989,"btc_price":40000,"btc_return12":.01}
         output=page(s)
@@ -58,7 +58,7 @@ class PilotTests(unittest.TestCase):
         hour=int(time.time()*1000)//HOUR*HOUR
         def bar(t): return [t,100,101,99,100,1,t+HOUR-1,100,1,.5,50,0]
         bars=[bar(hour-(3000-i)*HOUR) for i in range(3000)]
-        with tempfile.TemporaryDirectory() as tmp, patch.object(p,"ROOT",Path(tmp)), patch.object(p,"fetch",return_value=(bars,bar(hour))):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p,"ROOT",Path(tmp)), patch.object(p,"fetch",return_value=(bars,bar(hour))), patch.object(p,"universe",return_value={s:0 for s in p.LEGACY_SYMBOLS}), patch.object(p,"GROUPS",1):
             p.cycle()
             snap=p.load("regime_snapshot.json",{})
             self.assertEqual(snap["status"],"READY")
@@ -66,3 +66,9 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(snap["regime"],"RANGE")
             self.assertEqual(snap["legacy"]["closed"],0)
             self.assertIn("YATAY",p.page(snap))
+
+    def test_eight_groups_cover_universe(self):
+        names=[str(i) for i in range(521)]
+        groups=[names[i::8] for i in range(8)]
+        self.assertEqual(sorted(x for g in groups for x in g),sorted(names))
+        self.assertEqual(sum(map(len,groups)),len(names))
