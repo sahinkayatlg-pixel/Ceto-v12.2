@@ -49,3 +49,20 @@ class PilotTests(unittest.TestCase):
         out=regime_replay(bars,2990*HOUR,100,101,99,symbol="ETHUSDT",market=m)
         self.assertEqual(out["trades"],[])
         self.assertIsNone(out["candidate"])
+
+    def test_full_cycle(self):
+        import tempfile,time
+        from pathlib import Path
+        from unittest.mock import patch
+        import paper_pilot as p
+        hour=int(time.time()*1000)//HOUR*HOUR
+        def bar(t): return [t,100,101,99,100,1,t+HOUR-1,100,1,.5,50,0]
+        bars=[bar(hour-(3000-i)*HOUR) for i in range(3000)]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p,"ROOT",Path(tmp)), patch.object(p,"fetch",return_value=(bars,bar(hour))):
+            p.cycle()
+            snap=p.load("regime_snapshot.json",{})
+            self.assertEqual(snap["status"],"READY")
+            self.assertEqual(snap["scanned"],5)
+            self.assertEqual(snap["regime"],"RANGE")
+            self.assertEqual(snap["legacy"]["closed"],0)
+            self.assertIn("YATAY",p.page(snap))
