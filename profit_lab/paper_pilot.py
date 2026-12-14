@@ -87,6 +87,32 @@ def fetch(symbol,hour):
     with gzip.open(tmp,"wt",compresslevel=3) as fh: json.dump(old,fh,separators=(",",":"))
     os.replace(tmp,file)
     return old,partial
+def quality(p,bars,market):
+    # Heuristic quality, not a calibrated probability. No extra exchange calls.
+    import math
+    d=1 if p["side"]=="LONG" else -1
+    risk=abs(p["entry"]-p["sl"])
+    if not risk or not p["entry"]: return 0,{}
+    b=regime_engine.parse(bars)
+    feat=None
+    for feat in regime_engine.features(b): pass
+    e20,e50,f4,s4,de,dc,atr=feat
+    clamp=lambda x:max(0,min(1,x))
+    trend=10*int(d*(f4-s4)>0)+10*int(d*(dc-de)>0)+5*int(d*(e20-e50)>0)
+    regime,mom,r48=market
+    btc=10*clamp(d*mom/.015)+5*int((regime=="UP" and d==1) or (regime=="DOWN" and d==-1) or regime=="RANGE")
+    avg=sum(x[5] for x in b[-21:-1])/20
+    vol=15*clamp((b[-1][5]/avg)/2) if avg else 0
+    proximity=25*clamp(1-abs(p["current_price"]-p["entry"])/(.5*risk))
+    cost=.0014*p["entry"]/risk
+    reward=10*clamp(1-cost/.5)
+    age=10*clamp(1-p.get("age_bars",0)/4)
+    parts={"trend":round(trend,1),"btc":round(btc,1),"volume":round(vol,1),"entry":round(proximity,1),"cost":round(reward,1),"age":round(age,1)}
+    return round(sum(parts.values())),parts
+def grade(score):
+    return "A+" if score>=90 else "A" if score>=80 else "B" if score>=70 else "C" if score>=60 else "D"
+def rank_key(p):
+    return (-p.get("score",-1),p.get("symbol",""))
 def eligible_active(p):
     return bool(p.get("fresh") and time.time()-p.get("checked_at",0)<FRESH_SECONDS
                 and p.get("checked_hour")==int(time.time()*1000)//HOUR*HOUR)
@@ -142,7 +168,10 @@ def cycle():
             v=regime_engine.replay(bars,starts[s],float(partial[4]),float(partial[2]),float(partial[3]),symbol=s,market=regimes)
             ts=time.time()
             candidate=v["candidate"]
-            if candidate: candidate.update(checked_at=ts,checked_hour=hour)
+            if candidate:
+                candidate.update(checked_at=ts,checked_hour=hour)
+                candidate["score"],candidate["score_parts"]=quality(candidate,bars,regimes[int(bars[-1][0])])
+                candidate["grade"]=grade(candidate["score"])
             cache[s]={"symbol":s,"price":float(partial[4]),"candidate":candidate,"trades":v["trades"],"blocked_btc":v["blocked_btc"],"checked_at":ts}
             if s in LEGACY_SYMBOLS[1:]:
                 old=replay(bars,start["start_ms"],float(partial[4]),float(partial[2]),float(partial[3]),symbol=s,btc_klines=btc)
@@ -163,7 +192,7 @@ def cycle():
     trades.sort(key=lambda t:(t["exit_bar"],t["symbol"]))
     pnl=sum(t["net_r"]*10 for t in trades)
     active=[dict(r["candidate"],symbol=r["symbol"]) for r in result if r.get("candidate") and r["symbol"] in symbols]
-    active=[dict(p,fresh=eligible_active(p) and not blocked) for p in active]
+    active=sorted([dict(p,fresh=eligible_active(p) and not blocked) for p in active],key=rank_key)
     if legacy_rows:
         # Keep the prior legacy snapshot for symbols not yet revisited.
         old_trades=[dict(t,symbol=r["symbol"]) for r in legacy_rows.values() for t in r["trades"]]
@@ -207,16 +236,24 @@ def page(s):
             bottom='<p class="'+("up" if net>=0 else "down")+'"><b>'+e(format(net,"+.2f"))+' $</b></p>'
         else:
             status_text=labels.get(p["status"],p["status"])
+            if "score" in p: status_text+=" · "+str(p["score"])+"/100 · "+p["grade"]
+            else: status_text+=" · Puan bekleniyor"
             fields=[("Giriş",num(p["entry"])),("Güncel fiyat",num(p["current_price"]) if not stale else "Veri eski"),("SL",num(p["sl"])),("TP1",num(p["tp1"])),("TP2",num(p["tp"])),("Motor",p.get("motor","2R"))]
             bottom='<small>'+e("TP1 görüldü" if p.get("hit1") else "TP1 henüz görülmedi")+'</small>'
         cells=''.join('<div><small>'+e(k)+'</small><b>'+e(v)+'</b></div>' for k,v in fields)
         return '<article class="trade"><div class="head"><b class="'+kind+'">'+e(p["symbol"]+" · "+side)+'</b><b>'+e(p.get('motor','2R'))+'</b></div><p>'+e(status_text)+'</p><div class="grid">'+cells+'</div><p><small>'+e(stamp(p["entry_time"]/1000))+'</small></p>'+bottom+'</article>'
     active=s.get("active",[])
-    fresh=[p for p in active if eligible_active(p) and not stale]
-    other=[p for p in active if p not in fresh]
+    fresh=sorted([p for p in active if eligible_active(p) and not stale],key=rank_key)
+    other=sorted([p for p in active if p not in fresh],key=rank_key)
     trades=list(reversed(s.get("trades",[])))
     def cards(rows,closed=False):
         return ''.join(card(p,closed) for p in rows) or '<p class="muted">Henüz kayıt yok.</p>'
+    def ranked_cards(rows):
+        out=[]
+        for g in ("A+","A","B","C","D","Puan bekleniyor"):
+            selected=[p for p in rows if p.get("grade","Puan bekleniyor")==g]
+            if selected: out.append("<h3>"+e(g)+" · "+str(len(selected))+" sinyal</h3>"+cards(selected))
+        return "".join(out) or cards([])
     mom=s.get("btc_return12")
     kind="neutral" if mom is None or mom==0 else "up" if mom>0 else "down"
     name="Veri bekleniyor…" if stale or mom is None else "▲ BTC pozitif" if mom>0 else "▼ BTC negatif" if mom<0 else "◆ BTC nötr"
@@ -238,7 +275,7 @@ def page(s):
     archive=cards(list(reversed(legacy_trades))[:30],True)
     old_net=format(legacy.get("paper_pnl",0),"+.2f") if legacy else "—"
     scan_label="Taranıyor…" if s.get("scanning") else "Şimdi Tara"
-    return f"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>Çeto Profit Pilot · V16.5 arayüzü</title><style>body{{font:16px system-ui;background:#101722;color:#e5edf7;margin:16px}}main{{max-width:860px;margin:auto}}h1{{color:#73e2ba;font-size:24px}}h2{{font-size:19px}}section{{background:#1c2839;border-radius:12px;padding:14px;margin:12px 0}}button{{background:#73e2ba;color:#10231e;font:bold 18px system-ui;width:100%;padding:14px;border:0;border-radius:10px;cursor:pointer}}small,.muted{{color:#abb8cd}}a{{color:#73e2ba}}.dashboard{{background:#172434;border:1px solid #32465b}}.hero{{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}}.hero.up{{background:#133b31;border-color:#73e2ba}}.hero.down{{background:#40252e;border-color:#ff8989}}.hero.stale{{border-color:#95a5ba}}.hero b{{display:block;font-size:25px;line-height:1.15;margin:5px 0}}.up{{color:#73e2ba}}.down{{color:#ff8989}}.grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}}.tile,.trade{{background:#101722;border-radius:9px;padding:12px;min-width:0}}.tile b{{font-size:23px;display:block;margin:4px 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}}.wide{{grid-column:1/-1}}.trade{{margin:9px 0}}.head{{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}}.trade .grid b{{display:block;overflow-wrap:anywhere;margin:3px 0}}.foot{{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px;font-size:13px}}details summary{{cursor:pointer;font-weight:bold;font-size:19px}}@media(max-width:370px){{.tile b{{font-size:19px}}}}</style><main><h1>🛡 Çeto Profit Pilot · 2R</h1><small>SANAL İŞLEM • V16.5 arayüzü • Emir göndermez</small><section class="dashboard"><div class="hero {kind}"><small>GENEL PİYASA YÖNÜ · BTC</small><b>{e(name)}</b><small>48 saat hareket + 4H / 1D trend · 12 saat BTC giriş koruması</small></div><div class="grid">{tiles}</div><div class="foot"><span>{e(last)}</span><a href="#history">Detaylı performans →</a></div></section><section><button id="scan" onclick="scanNow()">{scan_label}</button><p id="scanmsg"></p><p>Tarama durumu: {e(note)}</p><small>Otomatik gruplar · {s.get("group",0)}/{s.get("groups",GROUPS)} · doğrulanan {s.get("scanned",0)}/{s.get("symbols",0)} · yetersiz/hatalı {s.get("skipped",0)} · grup ilerleme {s.get("group_done",0)}/{s.get("group_total",0)}</small><p><small>{e(s.get("error","")) if stale else ""}</small></p></section><section><h2>🔒 Sabit aktif giriş fırsatları</h2><small>TP1/TP2/SL görmemiş ve girişe yakın doğrulanmış adaylar.</small>{cards(fresh)}</section><section><h2>Takip edilen diğer sanal işlemler</h2><small>Giriş, TP ve SL seviyeleri sabit. Bu bölüm yeni giriş önerisi değildir.</small>{cards(other)}</section><section id="history"><details open><summary>Son kapanan sanal işlemler ({n})</summary>{cards(trades[:30],True)}</details><small>Tüm kayıtlar korunur. Ekranda son 30 işlem. <a href="/api/status">Tüm veriler</a></small></section><section><details><summary>Önceki 2R pilot · {e(old_net)} $</summary><p>Bağımsız eski portföy, yeni motorlara dahil değil.</p>{archive}</details></section><small>1H kapanış · 4H/1D yön · 12 saat BTC filtresi · %0,14 maliyet varsayımı; funding/teminat hariç. TP1 gözlem; TP2 veya SL tam çıkış. Mum kapanışlarıyla simülasyon, gerçek gerçekleşme garantisi değildir. Yeni rejim seçimi ileriye dönük deneydir.</small></main><script>async function scanNow(){{const b=document.getElementById("scan");b.disabled=true;try{{let r=await fetch("/api/scan",{{method:"POST"}}),j=await r.json();document.getElementById("scanmsg").textContent=j.message;}}catch(e){{document.getElementById("scanmsg").textContent="Bağlantı hatası";}}finally{{b.disabled=false;}}}}</script></html>"""
+    return f"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="60"><title>Çeto Profit Pilot · V16.5 arayüzü</title><style>body{{font:16px system-ui;background:#101722;color:#e5edf7;margin:16px}}main{{max-width:860px;margin:auto}}h1{{color:#73e2ba;font-size:24px}}h2{{font-size:19px}}section{{background:#1c2839;border-radius:12px;padding:14px;margin:12px 0}}button{{background:#73e2ba;color:#10231e;font:bold 18px system-ui;width:100%;padding:14px;border:0;border-radius:10px;cursor:pointer}}small,.muted{{color:#abb8cd}}a{{color:#73e2ba}}.dashboard{{background:#172434;border:1px solid #32465b}}.hero{{padding:15px;border-radius:10px;background:#253449;border-left:5px solid #e9b65a;margin-bottom:12px}}.hero.up{{background:#133b31;border-color:#73e2ba}}.hero.down{{background:#40252e;border-color:#ff8989}}.hero.stale{{border-color:#95a5ba}}.hero b{{display:block;font-size:25px;line-height:1.15;margin:5px 0}}.up{{color:#73e2ba}}.down{{color:#ff8989}}.grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}}.tile,.trade{{background:#101722;border-radius:9px;padding:12px;min-width:0}}.tile b{{font-size:23px;display:block;margin:4px 0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}}.wide{{grid-column:1/-1}}.trade{{margin:9px 0}}.head{{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}}.trade .grid b{{display:block;overflow-wrap:anywhere;margin:3px 0}}.foot{{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px;font-size:13px}}details summary{{cursor:pointer;font-weight:bold;font-size:19px}}@media(max-width:370px){{.tile b{{font-size:19px}}}}</style><main><h1>🛡 Çeto Profit Pilot · 2R</h1><small>SANAL İŞLEM • V16.5 arayüzü • Emir göndermez</small><section class="dashboard"><div class="hero {kind}"><small>GENEL PİYASA YÖNÜ · BTC</small><b>{e(name)}</b><small>48 saat hareket + 4H / 1D trend · 12 saat BTC giriş koruması</small></div><div class="grid">{tiles}</div><div class="foot"><span>{e(last)}</span><a href="#history">Detaylı performans →</a></div></section><section><button id="scan" onclick="scanNow()">{scan_label}</button><p id="scanmsg"></p><p>Tarama durumu: {e(note)}</p><small>Otomatik gruplar · {s.get("group",0)}/{s.get("groups",GROUPS)} · doğrulanan {s.get("scanned",0)}/{s.get("symbols",0)} · yetersiz/hatalı {s.get("skipped",0)} · grup ilerleme {s.get("group_done",0)}/{s.get("group_total",0)}</small><p><small>{e(s.get("error","")) if stale else ""}</small></p></section><section><h2>🔒 Sabit aktif giriş fırsatları</h2><small>TP1/TP2/SL görmemiş ve girişe yakın doğrulanmış adaylar.</small><p><small>100 üzerinden teknik kalite; başarı olasılığı değildir. Yüksekten düşüğe sıralanır.</small></p>{ranked_cards(fresh)}</section><section><h2>Takip edilen diğer sanal işlemler</h2><small>Giriş, TP ve SL seviyeleri sabit. Bu bölüm yeni giriş önerisi değildir.</small>{cards(other)}</section><section id="history"><details open><summary>Son kapanan sanal işlemler ({n})</summary>{cards(trades[:30],True)}</details><small>Tüm kayıtlar korunur. Ekranda son 30 işlem. <a href="/api/status">Tüm veriler</a></small></section><section><details><summary>Önceki 2R pilot · {e(old_net)} $</summary><p>Bağımsız eski portföy, yeni motorlara dahil değil.</p>{archive}</details></section><small>1H kapanış · 4H/1D yön · 12 saat BTC filtresi · %0,14 maliyet varsayımı; funding/teminat hariç. TP1 gözlem; TP2 veya SL tam çıkış. Mum kapanışlarıyla simülasyon, gerçek gerçekleşme garantisi değildir. Yeni rejim seçimi ileriye dönük deneydir.</small></main><script>async function scanNow(){{const b=document.getElementById("scan");b.disabled=true;try{{let r=await fetch("/api/scan",{{method:"POST"}}),j=await r.json();document.getElementById("scanmsg").textContent=j.message;}}catch(e){{document.getElementById("scanmsg").textContent="Bağlantı hatası";}}finally{{b.disabled=false;}}}}</script></html>"""
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if urllib.parse.urlsplit(self.path).path!="/api/scan": self.send_error(404);return
